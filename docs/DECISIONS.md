@@ -134,7 +134,7 @@ Boilerplate `frontend-boilerplate-tsr` menyimpan access/refresh token di cookie 
 - Refresh token (30 hari, rotasi) di cookie `HttpOnly; Secure; SameSite=Strict; Path=/api/v1/auth`, di-set oleh API.
 - Saat aplikasi dibuka, panggil `POST /auth/refresh` (credentials: include).
 - FE dan API wajib **same-site** (mis. `app.domain` + `api.domain`), dan CORS memakai allowlist + credentials.
-- Saat offline, aplikasi tetap terbuka memakai data IndexedDB dan kunci PIN. Sinkron menunggu refresh berhasil.
+- Saat offline, aplikasi tetap terbuka baca-saja memakai data IndexedDB (kunci PIN dihapus oleh D-26). Sinkron menunggu refresh berhasil.
 
 ### D-19 — Kunci aplikasi (DIGANTIKAN D-26)
 - PIN 6 digit diverifikasi lokal: hash PBKDF2 (WebCrypto, ≥ 210k iterasi) + salt di IndexedDB. Setelah 5 kali salah, wajib login ulang online.
