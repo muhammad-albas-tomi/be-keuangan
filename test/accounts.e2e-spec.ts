@@ -3,10 +3,20 @@ import { AccountsModule } from 'src/modules/accounts/accounts.module';
 import { User } from 'src/modules/users/entities/user.entity';
 import request from 'supertest';
 import { App } from 'supertest/types';
-import { DataSource } from 'typeorm';
+import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { TransactionSource } from 'src/modules/transactions/enums/transaction-source.enum';
+import { TransactionType } from 'src/modules/transactions/enums/transaction-type.enum';
+import { Transaction } from 'src/modules/transactions/entities/transaction.entity';
+import { DataSource, DeepPartial } from 'typeorm';
 import { createTestApp } from './utils/app';
 import { signAccessToken } from './utils/auth';
-import { createUser } from './utils/factories';
+import {
+  createAccount as createAccountRow,
+  createCategory,
+  createTransaction,
+  createUser,
+} from './utils/factories';
 
 interface AccountBody {
   id: string;
@@ -92,18 +102,11 @@ describe('Akun / dompet F04 (e2e)', () => {
       request(http).post('/api/v1/accounts').send({}),
       request(http).get(`/api/v1/accounts/${MISSING_ID}`),
       request(http).patch(`/api/v1/accounts/${MISSING_ID}`).send({}),
+      request(http).delete(`/api/v1/accounts/${MISSING_ID}`),
     ]);
     for (const res of responses) {
       expectError(res, 401, 'notAuthenticated', null);
     }
-  });
-
-  it('tidak ada rute DELETE di Sprint 1 (K-3)', async () => {
-    const account = await createAccount(tokenA);
-    const res = await request(http)
-      .delete(`/api/v1/accounts/${account.id}`)
-      .set(auth(tokenA));
-    expect(res.status).toBe(404);
   });
 
   describe('POST /accounts', () => {
@@ -288,6 +291,18 @@ describe('Akun / dompet F04 (e2e)', () => {
       });
     });
 
+    it('DELETE milik A oleh B → 404 dan akun A tetap ada', async () => {
+      const res = await request(http)
+        .delete(`/api/v1/accounts/${accountA.id}`)
+        .set(auth(tokenB));
+      expectError(res, 404, 'notFound', 'id');
+
+      const check = await request(http)
+        .get(`/api/v1/accounts/${accountA.id}`)
+        .set(auth(tokenA));
+      expect(check.status).toBe(200);
+    });
+
     it('PATCH body kosong ke akun milik A oleh B → 404', async () => {
       const res = await request(http)
         .patch(`/api/v1/accounts/${accountA.id}`)
@@ -408,6 +423,306 @@ describe('Akun / dompet F04 (e2e)', () => {
       const again = await patch(false);
       expect(again.status).toBe(200);
       expect((again.body as { data: AccountBody }).data.archivedAt).toBeNull();
+    });
+  });
+
+  describe('saldo F04-4', () => {
+    let user: User;
+    let token: string;
+
+    beforeAll(async () => {
+      user = await createUser(ds);
+      token = signAccessToken(user);
+    });
+
+    const tx = (
+      accountId: string,
+      overrides: DeepPartial<Transaction>,
+      owner: string = user.id,
+    ) => createTransaction(ds, owner, { accountId, ...overrides });
+
+    const balanceOf = async (id: string) => {
+      const res = await request(http)
+        .get(`/api/v1/accounts/${id}`)
+        .set(auth(token));
+      expect(res.status).toBe(200);
+      return (res.body as { data: AccountBody }).data.balance;
+    };
+
+    it('awal + pemasukan − pengeluaran ± transfer ± penyesuaian; tombstone diabaikan', async () => {
+      const wallet = await createAccountRow(ds, user.id, {
+        openingBalance: 100_000,
+      });
+      const bank = await createAccountRow(ds, user.id);
+      const category = await createCategory(ds, user.id);
+      const expense = { categoryId: category.id };
+
+      await tx(wallet.id, { type: TransactionType.INCOME, amount: 50_000 });
+      await tx(wallet.id, { ...expense, amount: 20_000 });
+      // transfer keluar dari wallet dan transfer masuk ke wallet
+      await tx(wallet.id, {
+        type: TransactionType.TRANSFER,
+        toAccountId: bank.id,
+        amount: 10_000,
+      });
+      await tx(bank.id, {
+        type: TransactionType.TRANSFER,
+        toAccountId: wallet.id,
+        amount: 5_000,
+      });
+      // penyesuaian saldo (D-10): income menambah, expense mengurangi
+      await tx(wallet.id, {
+        type: TransactionType.INCOME,
+        source: TransactionSource.ADJUSTMENT,
+        amount: 3_000,
+      });
+      await tx(wallet.id, {
+        type: TransactionType.EXPENSE,
+        source: TransactionSource.ADJUSTMENT,
+        amount: 1_000,
+      });
+      // tombstone (semua bentuk) tidak dihitung
+      const deletedAt = new Date();
+      await tx(wallet.id, { ...expense, amount: 999_999, deletedAt });
+      await tx(wallet.id, {
+        type: TransactionType.INCOME,
+        amount: 888_888,
+        deletedAt,
+      });
+      await tx(wallet.id, {
+        type: TransactionType.TRANSFER,
+        toAccountId: bank.id,
+        amount: 777_777,
+        deletedAt,
+      });
+      await tx(bank.id, {
+        type: TransactionType.TRANSFER,
+        toAccountId: wallet.id,
+        amount: 666_666,
+        deletedAt,
+      });
+
+      // 100.000 + 50.000 − 20.000 − 10.000 + 5.000 + 3.000 − 1.000
+      expect(await balanceOf(wallet.id)).toBe(127_000);
+      // 0 + 10.000 (transfer masuk) − 5.000 (transfer keluar)
+      expect(await balanceOf(bank.id)).toBe(5_000);
+    });
+
+    it('saldo boleh negatif; openingBalance yang di-PATCH menggeser saldo (K-9 a)', async () => {
+      const account = await createAccountRow(ds, user.id, {
+        openingBalance: 1_000,
+      });
+      await tx(account.id, {
+        categoryId: (await createCategory(ds, user.id)).id,
+        amount: 4_000,
+      });
+      expect(await balanceOf(account.id)).toBe(-3_000);
+
+      const res = await request(http)
+        .patch(`/api/v1/accounts/${account.id}`)
+        .set(auth(token))
+        .send({ openingBalance: 10_000 });
+      expect(res.status).toBe(200);
+      expect((res.body as { data: AccountBody }).data).toMatchObject({
+        openingBalance: 10_000,
+        balance: 6_000,
+      });
+    });
+
+    it('transaksi pengguna lain tidak ikut terhitung', async () => {
+      const account = await createAccountRow(ds, user.id, {
+        openingBalance: 500,
+      });
+      await ds.getRepository(Transaction).save(
+        ds.getRepository(Transaction).create({
+          userId: userB.id,
+          accountId: account.id,
+          type: TransactionType.INCOME,
+          source: TransactionSource.MANUAL,
+          amount: 9_999,
+          occurredOn: '2026-12-21',
+          occurredAt: new Date('2026-12-21T05:00:00.000Z'),
+          clientId: randomUUID(),
+        }),
+      );
+      expect(await balanceOf(account.id)).toBe(500);
+    });
+
+    it('daftar: saldo tiap akun di halaman benar (satu agregat)', async () => {
+      const listUser = await createUser(ds);
+      const listToken = signAccessToken(listUser);
+      const a = await createAccountRow(ds, listUser.id, {
+        name: 'A',
+        openingBalance: 1_000,
+      });
+      const b = await createAccountRow(ds, listUser.id, {
+        name: 'B',
+        openingBalance: 2_000,
+      });
+      const c = await createAccountRow(ds, listUser.id, { name: 'C' });
+      await createTransaction(ds, listUser.id, {
+        accountId: a.id,
+        type: TransactionType.TRANSFER,
+        toAccountId: b.id,
+        amount: 300,
+      });
+      await createTransaction(ds, listUser.id, {
+        accountId: b.id,
+        type: TransactionType.INCOME,
+        amount: 50,
+      });
+
+      const res = await request(http)
+        .get('/api/v1/accounts?orderBy=name:ASC')
+        .set(auth(listToken));
+      expect(res.status).toBe(200);
+      expect(
+        (res.body as { data: AccountBody[] }).data.map((x) => [
+          x.id,
+          x.balance,
+        ]),
+      ).toEqual([
+        [a.id, 700],
+        [b.id, 2_350],
+        [c.id, 0],
+      ]);
+    });
+  });
+
+  describe('DELETE /accounts/:id', () => {
+    let user: User;
+    let token: string;
+
+    beforeAll(async () => {
+      user = await createUser(ds);
+      token = signAccessToken(user);
+    });
+
+    const del = (id: string) =>
+      request(http).delete(`/api/v1/accounts/${id}`).set(auth(token));
+    const get = (id: string) =>
+      request(http).get(`/api/v1/accounts/${id}`).set(auth(token));
+
+    it('akun tanpa transaksi → 204 tanpa body, lalu GET → 404 dan baris hilang', async () => {
+      const account = await createAccount(token, { name: 'Sementara' });
+      const res = await del(account.id);
+      expect(res.status).toBe(204);
+      expect(res.body).toEqual({});
+      expectError(await get(account.id), 404, 'notFound', 'id');
+
+      const rows = await ds.query<unknown[]>(
+        `SELECT 1 FROM accounts WHERE id = $1`,
+        [account.id],
+      );
+      expect(rows).toHaveLength(0);
+      // nama bebas dipakai lagi (indeks unik ikut terlepas)
+      await createAccount(token, { name: 'Sementara' });
+    });
+
+    it('akun diarsip tanpa transaksi tetap bisa dihapus', async () => {
+      const account = await createAccount(token);
+      await request(http)
+        .patch(`/api/v1/accounts/${account.id}`)
+        .set(auth(token))
+        .send({ archived: true })
+        .expect(200);
+      expect((await del(account.id)).status).toBe(204);
+    });
+
+    it('hapus dua kali → 404 kedua kali; id tak dikenal → 404; bukan UUID → 400', async () => {
+      const account = await createAccount(token);
+      expect((await del(account.id)).status).toBe(204);
+      expectError(await del(account.id), 404, 'notFound', 'id');
+      expectError(await del(MISSING_ID), 404, 'notFound', 'id');
+      expectError(
+        await request(http).delete('/api/v1/accounts/123').set(auth(token)),
+        400,
+        'isUuid',
+        'id',
+      );
+    });
+
+    it.each<
+      [string, (accountId: string, otherId: string) => DeepPartial<Transaction>]
+    >([
+      ['sebagai accountId (aktif)', (accountId) => ({ accountId })],
+      [
+        'hanya tombstone sebagai accountId',
+        (accountId) => ({ accountId, deletedAt: new Date() }),
+      ],
+      [
+        'hanya sebagai toAccountId (transfer masuk)',
+        (toAccountId, accountId) => ({
+          accountId,
+          toAccountId,
+          type: TransactionType.TRANSFER,
+        }),
+      ],
+      [
+        'hanya tombstone sebagai toAccountId',
+        (toAccountId, accountId) => ({
+          accountId,
+          toAccountId,
+          type: TransactionType.TRANSFER,
+          deletedAt: new Date(),
+        }),
+      ],
+    ])(
+      '%s → 409 accountHasTransactions dan akun tetap ada',
+      async (_label, build) => {
+        const account = await createAccountRow(ds, user.id);
+        const other = await createAccountRow(ds, user.id);
+        await createTransaction(ds, user.id, build(account.id, other.id));
+
+        const res = await del(account.id);
+        expectError(res, 409, 'accountHasTransactions', 'id');
+        expect((res.body as ErrorBody).type).toBe('conflictError');
+        expect((await get(account.id)).status).toBe(200);
+      },
+    );
+
+    it('arsip adalah jalan keluar dari 409: akun bertransaksi bisa diarsip', async () => {
+      const account = await createAccountRow(ds, user.id);
+      await createTransaction(ds, user.id, { accountId: account.id });
+      expectError(await del(account.id), 409, 'accountHasTransactions', 'id');
+      const res = await request(http)
+        .patch(`/api/v1/accounts/${account.id}`)
+        .set(auth(token))
+        .send({ archived: true });
+      expect(res.status).toBe(200);
+    });
+
+    it('balapan: insert transaksi yang belum commit menahan DELETE, lalu 23503 → 409 (B4)', async () => {
+      const account = await createAccountRow(ds, user.id);
+      const category = await createCategory(ds, user.id);
+      const runner = ds.createQueryRunner();
+      await runner.connect();
+      await runner.startTransaction();
+      try {
+        // Penulis tanpa `lockUserWrites`: FK memegang kunci pada baris akun hingga commit.
+        await runner.manager.insert(Transaction, {
+          userId: user.id,
+          accountId: account.id,
+          categoryId: category.id,
+          type: TransactionType.EXPENSE,
+          source: TransactionSource.MANUAL,
+          amount: 1_000,
+          occurredOn: '2026-12-21',
+          occurredAt: new Date('2026-12-21T05:00:00.000Z'),
+          clientId: randomUUID(),
+        });
+
+        const pending = del(account.id).then((res) => res);
+        // DELETE sudah lolos cek EXISTS (baris belum terlihat) dan menunggu kunci baris akun.
+        await sleep(500);
+        await runner.commitTransaction();
+
+        expectError(await pending, 409, 'accountHasTransactions', 'id');
+      } finally {
+        if (runner.isTransactionActive) await runner.rollbackTransaction();
+        await runner.release();
+      }
+      expect((await get(account.id)).status).toBe(200);
     });
   });
 

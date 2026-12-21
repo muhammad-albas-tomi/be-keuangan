@@ -1,8 +1,7 @@
 import { ApiProperty } from '@nestjs/swagger';
-import { Expose, Transform } from 'class-transformer';
+import { Expose } from 'class-transformer';
 import { ACCOUNT_ICON_PATTERN } from '../entities/account.entity';
 import { AccountType } from '../enums/account-type.enum';
-import { IAccount } from '../interfaces/account.interface';
 
 /**
  * `AccountDto` kontrak §2.2. Pakai dengan
@@ -30,17 +29,16 @@ export class ResponseAccountDto {
   openingBalance: number;
 
   /**
-   * S1: selalu = `openingBalance` karena tabel transaksi belum ada.
-   * S2 menggantinya dengan rumus F04-4: saldo awal + pemasukan − pengeluaran ± transfer.
+   * Rumus F04-4: saldo awal + pemasukan − pengeluaran − transfer keluar + transfer masuk,
+   * dari transaksi yang belum dihapus (penyesuaian = pemasukan/pengeluaran). Dihitung
+   * `AccountsService` dan dipasang ke entitas sebelum transformasi; bukan kolom DB.
    */
   @ApiProperty({
-    description: 'Saldo terkini. Sprint 1: sama dengan openingBalance.',
+    description:
+      'Saldo terkini (F04-4): openingBalance + pemasukan − pengeluaran ± transfer.',
     example: 150000,
   })
   @Expose()
-  @Transform(
-    ({ obj }: { obj: Pick<IAccount, 'openingBalance'> }) => obj.openingBalance,
-  )
   balance: number;
 
   @ApiProperty({ type: String, format: 'date-time', nullable: true })

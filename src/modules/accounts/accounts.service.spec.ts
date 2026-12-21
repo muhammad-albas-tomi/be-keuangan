@@ -1,5 +1,11 @@
 import { HttpStatus } from '@nestjs/common';
 import { ConflictException } from 'src/common/bases/exceptions/templates/conflict.exception';
+import { NotFoundException } from 'src/common/bases/exceptions/templates/not-found.exception';
+import {
+  TRANSACTIONS_ACCOUNT_FK,
+  TRANSACTIONS_CATEGORY_FK,
+  TRANSACTIONS_TO_ACCOUNT_FK,
+} from '../transactions/entities/transaction.entity';
 import { IsNull, Not, QueryFailedError } from 'typeorm';
 import { AccountsRepository } from './accounts.repository';
 import { AccountsService } from './accounts.service';
@@ -11,15 +17,26 @@ import { AccountType } from './enums/account-type.enum';
 const USER_ID = '3f0c2a1e-8b7d-4c5e-9f6a-1b2c3d4e5f60';
 const ACCOUNT_ID = 'b9a3c0de-1111-4222-8333-444455556666';
 
-function uniqueViolation(constraint: string): QueryFailedError {
+function pgViolation(code: string, constraint: string): QueryFailedError {
   return new QueryFailedError(
     'INSERT',
     [],
-    Object.assign(new Error('duplicate key'), { code: '23505', constraint }),
+    Object.assign(new Error('violation'), { code, constraint }),
   );
 }
 
+const uniqueViolation = (constraint: string) =>
+  pgViolation('23505', constraint);
+
+const OPENING = 1_000;
+
 describe('AccountsService', () => {
+  const entityManager = {
+    query: jest.fn(),
+    existsBy: jest.fn(),
+    exists: jest.fn(),
+    delete: jest.fn(),
+  };
   const repository = {
     metadata: { name: 'Account' },
     findAndCount: jest.fn(),
@@ -28,6 +45,12 @@ describe('AccountsService', () => {
     create: jest.fn((data: object) => ({ id: ACCOUNT_ID, ...data })),
     insert: jest.fn(),
     findOneByOrFail: jest.fn(),
+    sumMovements: jest.fn(),
+    manager: {
+      transaction: jest.fn((work: (m: typeof entityManager) => unknown) =>
+        work(entityManager),
+      ),
+    },
   };
   const service = new AccountsService(
     repository as unknown as AccountsRepository,
@@ -36,8 +59,141 @@ describe('AccountsService', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     repository.findAndCount.mockResolvedValue([[], 0]);
-    repository.findOneBy.mockResolvedValue({ id: ACCOUNT_ID });
+    repository.findOneBy.mockResolvedValue({
+      id: ACCOUNT_ID,
+      openingBalance: OPENING,
+    });
+    repository.findOneByOrFail.mockResolvedValue({
+      id: ACCOUNT_ID,
+      openingBalance: OPENING,
+    });
     repository.update.mockResolvedValue({ affected: 1 });
+    repository.sumMovements.mockResolvedValue(new Map());
+    entityManager.existsBy.mockResolvedValue(true);
+    entityManager.exists.mockResolvedValue(false);
+  });
+
+  describe('balance (F04-4)', () => {
+    it('findAll: satu agregat untuk seluruh halaman; saldo = awal + pergerakan', async () => {
+      const other = 'c1111111-1111-4222-8333-444455556666';
+      repository.findAndCount.mockResolvedValue([
+        [
+          { id: ACCOUNT_ID, openingBalance: OPENING },
+          { id: other, openingBalance: 50 },
+        ],
+        2,
+      ]);
+      repository.sumMovements.mockResolvedValue(
+        new Map([
+          [ACCOUNT_ID, -250n],
+          [other, 700n],
+        ]),
+      );
+
+      const [accounts, total] = await service.findAll(
+        USER_ID,
+        Object.assign(new FilteringAccountDto(), {
+          status: AccountStatus.ALL,
+        }),
+      );
+
+      expect(repository.sumMovements).toHaveBeenCalledTimes(1);
+      expect(repository.sumMovements).toHaveBeenCalledWith(USER_ID, [
+        ACCOUNT_ID,
+        other,
+      ]);
+      expect(total).toBe(2);
+      expect(accounts.map((a) => a.balance)).toEqual([750, 750]);
+    });
+
+    it('akun tanpa transaksi: saldo = saldo awal; boleh negatif bila keluar > awal', async () => {
+      expect((await service.findOne(USER_ID, ACCOUNT_ID)).balance).toBe(
+        OPENING,
+      );
+
+      repository.sumMovements.mockResolvedValue(
+        new Map([[ACCOUNT_ID, -1_500n]]),
+      );
+      expect((await service.findOne(USER_ID, ACCOUNT_ID)).balance).toBe(-500);
+    });
+
+    it('saldo di luar safe integer → RangeError (tidak membulatkan diam-diam)', async () => {
+      repository.findOneBy.mockResolvedValue({
+        id: ACCOUNT_ID,
+        openingBalance: Number.MAX_SAFE_INTEGER,
+      });
+      repository.sumMovements.mockResolvedValue(new Map([[ACCOUNT_ID, 1n]]));
+      await expect(service.findOne(USER_ID, ACCOUNT_ID)).rejects.toThrow(
+        RangeError,
+      );
+    });
+  });
+
+  describe('remove', () => {
+    const run = () => service.remove(USER_ID, ACCOUNT_ID);
+
+    it('kunci tulis pengguna diambil lebih dulu, lalu hapus bila tidak dirujuk', async () => {
+      await run();
+
+      expect(entityManager.query).toHaveBeenCalledWith(
+        expect.stringContaining('pg_advisory_xact_lock'),
+        [USER_ID],
+      );
+      expect(entityManager.query.mock.invocationCallOrder[0]).toBeLessThan(
+        entityManager.exists.mock.invocationCallOrder[0],
+      );
+      expect(entityManager.delete).toHaveBeenCalledWith(expect.anything(), {
+        id: ACCOUNT_ID,
+        userId: USER_ID,
+      });
+    });
+
+    it('cek rujukan memakai accountId ATAU toAccountId milik pengguna', async () => {
+      await run();
+      expect(entityManager.exists).toHaveBeenCalledWith(expect.anything(), {
+        where: [
+          { userId: USER_ID, accountId: ACCOUNT_ID },
+          { userId: USER_ID, toAccountId: ACCOUNT_ID },
+        ],
+      });
+    });
+
+    it('akun tidak ada / milik pengguna lain → 404 dan tidak menghapus', async () => {
+      entityManager.existsBy.mockResolvedValue(false);
+      await expect(run()).rejects.toBeInstanceOf(NotFoundException);
+      expect(entityManager.delete).not.toHaveBeenCalled();
+    });
+
+    it('dirujuk transaksi → 409 accountHasTransactions dan tidak menghapus', async () => {
+      entityManager.exists.mockResolvedValue(true);
+      const error: unknown = await run().catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(ConflictException);
+      expect((error as ConflictException).getResponse()).toMatchObject({
+        code: 'accountHasTransactions',
+        attr: 'id',
+      });
+      expect(entityManager.delete).not.toHaveBeenCalled();
+    });
+
+    it.each([TRANSACTIONS_ACCOUNT_FK, TRANSACTIONS_TO_ACCOUNT_FK])(
+      'balapan: 23503 %s saat DELETE → 409 accountHasTransactions',
+      async (constraint) => {
+        entityManager.delete.mockRejectedValueOnce(
+          pgViolation('23503', constraint),
+        );
+        const error: unknown = await run().catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(ConflictException);
+        expect((error as ConflictException).getResponse()).toMatchObject({
+          code: 'accountHasTransactions',
+        });
+      },
+    );
+
+    it('23503 constraint lain (mis. kategori) diteruskan apa adanya', async () => {
+      const other = pgViolation('23503', TRANSACTIONS_CATEGORY_FK);
+      entityManager.delete.mockRejectedValueOnce(other);
+      await expect(run()).rejects.toBe(other);
+    });
   });
 
   describe('findAll: filter status', () => {
