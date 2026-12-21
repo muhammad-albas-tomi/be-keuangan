@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { lockUserWrites } from 'src/common/database/user-lock';
+import { Account } from 'src/modules/accounts/entities/account.entity';
 import { CategoryKind } from 'src/modules/categories/enums/kind.enum';
 import { Transaction } from 'src/modules/transactions/entities/transaction.entity';
 import { TransactionSource } from 'src/modules/transactions/enums/transaction-source.enum';
@@ -10,7 +11,7 @@ import { addDays } from 'src/modules/transactions/transaction-rules';
 import { TransactionsModule } from 'src/modules/transactions/transactions.module';
 import { TransactionsService } from 'src/modules/transactions/transactions.service';
 import { toLocalDate } from 'src/shared/budget-engine/budget-engine';
-import { DataSource } from 'typeorm';
+import { DataSource, EntityManager } from 'typeorm';
 import { createTestApp } from './utils/app';
 import {
   createAccount,
@@ -261,6 +262,103 @@ describe('TransactionWriter dan flexibleSpent (e2e)', () => {
       );
 
       expect((await run(user.id, create())).status).toBe('created');
+    });
+  });
+
+  describe('konkurensi query pada manager transaksi', () => {
+    type Callback = (...result: unknown[]) => void;
+    type PgClient = { query: (...args: unknown[]) => unknown };
+    const isCallback = (value: unknown): value is Callback =>
+      typeof value === 'function';
+
+    /** Maks query yang berjalan bersamaan pada koneksi transaksi, dan total query. */
+    const measure = (run: (manager: EntityManager) => Promise<unknown>) =>
+      ds.transaction(async (manager) => {
+        // `connect()` bertipe `any`; yang dipakai hanya `query` milik koneksi pg.
+        const client = (await manager.queryRunner!.connect()) as PgClient;
+        const original = client.query.bind(client);
+        let inFlight = 0;
+        let max = 0;
+        let total = 0;
+        client.query = (...args: unknown[]) => {
+          total++;
+          max = Math.max(max, ++inFlight);
+          const done = args.at(-1);
+          if (isCallback(done)) {
+            return original(...args.slice(0, -1), (...result: unknown[]) => {
+              inFlight--;
+              done(...result);
+            });
+          }
+          const pending = original(...args) as Promise<unknown>;
+          const release = () => void inFlight--;
+          void pending.then(release, release);
+          return pending;
+        };
+        try {
+          await run(manager);
+        } finally {
+          client.query = original;
+        }
+        return { max, total };
+      });
+
+    it('apply tidak mengirim query paralel ke satu koneksi (create, update, hapus, rejected)', async () => {
+      const { user, account, category, create, data } = await seed();
+      const other = await createAccount(ds, user.id);
+      const operation = create();
+
+      // Kontrol: pengukur memang mendeteksi query paralel pada koneksi yang sama.
+      const control = await measure((manager) =>
+        Promise.all([manager.find(Account), manager.find(Account)]),
+      );
+      expect(control.max).toBe(2);
+
+      const apply = (op: unknown) =>
+        measure(async (manager) => {
+          await lockUserWrites(manager, user.id);
+          return writer.apply(manager, user.id, op);
+        });
+      const runs = [
+        // create: cek akun + kategori
+        operation,
+        // transfer: dua akun, tanpa kategori
+        create({ type: 'transfer', categoryId: null, toAccountId: other.id }),
+        // update: baris lama + cek akun + kategori
+        {
+          clientId: randomUUID(),
+          id: operation.id,
+          baseVersion: 1,
+          data: data({ accountId: account.id, categoryId: category.id }),
+        },
+        // rejected karena kepemilikan: kedua query tetap berurutan
+        create({ accountId: randomUUID(), categoryId: randomUUID() }),
+        {
+          clientId: randomUUID(),
+          id: operation.id,
+          baseVersion: null,
+          deleted: true,
+        },
+      ];
+      for (const op of runs) {
+        const { max, total } = await apply(op);
+        expect(max).toBe(1);
+        expect(total).toBeGreaterThanOrEqual(2);
+      }
+    });
+
+    it('flexibleSpent dengan manager transaksi memakai satu query', async () => {
+      const user = await createUser(ds);
+
+      const { max, total } = await measure((manager) =>
+        service.flexibleSpent(
+          user.id,
+          { periodStart: '2026-12-01', today: '2026-12-21' },
+          manager,
+        ),
+      );
+
+      expect({ max, total }).toEqual({ max: 1, total: 1 });
     });
   });
 

@@ -245,18 +245,19 @@ export class TransactionWriter {
   ): Promise<BaseExceptionResponse[] | null> {
     const accountIds = [input.accountId];
     if (input.toAccountId !== null) accountIds.push(input.toAccountId);
-    const [accounts, category] = await Promise.all([
-      manager.find(Account, {
-        select: { id: true },
-        where: { userId, id: In(accountIds) },
-      }),
+    // Berurutan: `manager` pemanggil = satu koneksi pg; query paralel pada koneksi yang sama
+    // deprecated dan menjadi error di pg 9.
+    const accounts = await manager.find(Account, {
+      select: { id: true },
+      where: { userId, id: In(accountIds) },
+    });
+    const category =
       input.categoryId === null
         ? null
-        : manager.findOne(Categories, {
+        : await manager.findOne(Categories, {
             select: { id: true },
             where: { userId, id: input.categoryId },
-          }),
-    ]);
+          });
 
     const owned = new Set(accounts.map(({ id }) => id));
     const errors: BaseExceptionResponse[] = [];
