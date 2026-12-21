@@ -18,6 +18,7 @@ const BOB = '22222222-2222-4222-8222-222222222222';
 const ALICE_WIDGET = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const BOB_WIDGET = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const NEW_WIDGET = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+const DELETED_WIDGET = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
 
 function widget(id: string, userId: string, name: string): Widget {
   return Object.assign(new Widget(), { id, userId, name, deletedAt: null });
@@ -96,6 +97,9 @@ describe('UserScopedService', () => {
     rows = [
       widget(ALICE_WIDGET, ALICE, 'dompet alice'),
       widget(BOB_WIDGET, BOB, 'dompet bob'),
+      Object.assign(widget(DELETED_WIDGET, ALICE, 'dompet terhapus'), {
+        deletedAt: new Date('2026-12-01T00:00:00.000Z'),
+      }),
     ];
     repository = fakeRepository(rows);
     service = new WidgetService(repository as unknown as Repository<Widget>);
@@ -122,10 +126,18 @@ describe('UserScopedService', () => {
         'id',
       );
       expect(foreign.getResponse()).toEqual(missing.getResponse());
-      expect(repository.findOneBy).toHaveBeenCalledWith({
-        id: ALICE_WIDGET,
-        userId: BOB,
-      });
+      expect(repository.findOneBy).toHaveBeenCalledWith(
+        expect.objectContaining({ id: ALICE_WIDGET, userId: BOB }),
+      );
+    });
+
+    it('baris soft-deleted milik pengguna sendiri → 404 notFound', async () => {
+      await expectHttpError(
+        service.findOneForUserOrFail(ALICE, DELETED_WIDGET),
+        404,
+        'notFound',
+        'id',
+      );
     });
   });
 
@@ -280,6 +292,22 @@ describe('UserScopedService', () => {
         'id',
       );
       expect(repository.update).not.toHaveBeenCalled();
+    });
+
+    it('baris soft-deleted → 404 notFound, baik dengan data maupun data kosong', async () => {
+      await expectHttpError(
+        service.updateForUser(ALICE, DELETED_WIDGET, { name: 'hidup lagi' }),
+        404,
+        'notFound',
+        'id',
+      );
+      await expectHttpError(
+        service.updateForUser(ALICE, DELETED_WIDGET, {}),
+        404,
+        'notFound',
+        'id',
+      );
+      expect(rows[2].name).toBe('dompet terhapus');
     });
   });
 });

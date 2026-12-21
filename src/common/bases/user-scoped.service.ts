@@ -52,6 +52,7 @@ export abstract class UserScopedService<T extends UserOwnedEntity> {
     const entity = await this.repository.findOneBy({
       id,
       userId,
+      deletedAt: IsNull(),
     } as FindOptionsWhere<T>);
 
     if (!entity) {
