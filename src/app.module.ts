@@ -3,7 +3,11 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { globalProviders } from './bootstrap/global-providers';
 import { ConfigModule } from './config/config.module';
 import { typeOrmConfig } from './database/database';
+import { AccountsModule } from './modules/accounts/accounts.module';
 import { AuthCoreModule } from './modules/auth/auth-core.module';
+import { AuthModule } from './modules/auth/auth.module';
+import { CategoriesModule } from './modules/categories/categories.module';
+import { UsersModule } from './modules/users/users.module';
 
 @Module({
   imports: [
@@ -13,6 +17,10 @@ import { AuthCoreModule } from './modules/auth/auth-core.module';
       inject: [],
     }),
     AuthCoreModule,
+    AuthModule,
+    UsersModule,
+    AccountsModule,
+    CategoriesModule,
   ],
   controllers: [],
   providers: globalProviders,
