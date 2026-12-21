@@ -40,9 +40,13 @@ const ANY_STRING: unknown = expect.any(String);
 const SOME_ID = '00000000-0000-4000-8000-000000000000';
 
 /** Seluruh rute G2 (§2.3 breakdown). Yang butuh Bearer harus 401, bukan 404. */
-const PROTECTED_ROUTES: [method: 'get' | 'post' | 'patch', path: string][] = [
+const PROTECTED_ROUTES: [
+  method: 'get' | 'post' | 'patch' | 'delete',
+  path: string,
+][] = [
   ['get', '/api/v1/me'],
   ['patch', '/api/v1/me'],
+  ['delete', '/api/v1/me'],
   ['get', '/api/v1/accounts'],
   ['post', '/api/v1/accounts'],
   ['get', `/api/v1/accounts/${SOME_ID}`],
