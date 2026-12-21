@@ -347,6 +347,39 @@ describe('Skema perencanaan: budgets, budget_fixed_items, category_allocations, 
       expect(await count('categories', user.id)).toBe(1);
     });
 
+    it('anak dengan userId berbeda dari pemilik anggaran ditolak (FK komposit)', async () => {
+      const budget = await createBudget(ds, { userId: user.id });
+      const category = await createCategory(ds, { userId: other.id });
+
+      await expect(
+        createFixedItem(ds, { userId: other.id, budgetId: budget.id }),
+      ).rejects.toMatchObject(dbError(FK_VIOLATION));
+      await expect(
+        createAllocation(ds, {
+          userId: other.id,
+          budgetId: budget.id,
+          categoryId: category.id,
+        }),
+      ).rejects.toMatchObject(dbError(FK_VIOLATION));
+      expect(await count('budget_fixed_items', other.id)).toBe(0);
+      expect(await count('category_allocations', other.id)).toBe(0);
+    });
+
+    it('memindahkan userId anak ke pengguna lain lewat UPDATE ditolak (FK komposit)', async () => {
+      const budget = await createBudget(ds, { userId: user.id });
+      const item = await createFixedItem(ds, {
+        userId: user.id,
+        budgetId: budget.id,
+      });
+
+      await expect(
+        ds.query(
+          `UPDATE "budget_fixed_items" SET "userId" = $1 WHERE "id" = $2`,
+          [other.id, item.id],
+        ),
+      ).rejects.toMatchObject(dbError(FK_VIOLATION));
+    });
+
     it('menghapus anggaran ikut menghapus butir tetap dan jatahnya, anggaran lain utuh', async () => {
       const doomed = await createBudget(ds, { userId: user.id });
       const kept = await createBudget(ds, {
@@ -388,6 +421,26 @@ describe('Skema perencanaan: budgets, budget_fixed_items, category_allocations, 
   });
 
   describe('goals', () => {
+    it('startSavedAmount tersimpan apa adanya dan default 0 (A-19)', async () => {
+      const withStart = await createGoal(ds, {
+        userId: user.id,
+        savedAmount: 700_000,
+        startSavedAmount: 300_000,
+      });
+      const withoutStart = await createGoal(ds, { userId: user.id });
+
+      const rows = await ds
+        .getRepository(Goal)
+        .find({ where: { userId: user.id } });
+      expect(rows.find((r) => r.id === withStart.id)).toMatchObject({
+        savedAmount: 700_000,
+        startSavedAmount: 300_000,
+      });
+      expect(rows.find((r) => r.id === withoutStart.id)).toMatchObject({
+        startSavedAmount: 0,
+      });
+    });
+
     it('default: savedAmount 0, isPrimary false, archivedAt null', async () => {
       const [row] = await ds.query<
         { savedAmount: string; isPrimary: boolean }[]
@@ -436,6 +489,16 @@ describe('Skema perencanaan: budgets, budget_fixed_items, category_allocations, 
       ['tipe tidak dikenal', { type: 'bogus' as GoalType }, 'CHK_goals_type'],
       ['targetAmount 0', { targetAmount: 0 }, 'CHK_goals_target_amount'],
       ['savedAmount negatif', { savedAmount: -1 }, 'CHK_goals_saved_amount'],
+      [
+        'startSavedAmount negatif',
+        { startSavedAmount: -1 },
+        'CHK_goals_start_saved_amount',
+      ],
+      [
+        'spending_cap dengan startSavedAmount > 0',
+        { type: GoalType.SPENDING_CAP, startSavedAmount: 1 },
+        'CHK_goals_cap_shape',
+      ],
       [
         'savings tanpa deadline',
         { deadline: null },

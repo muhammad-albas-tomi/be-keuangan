@@ -26,7 +26,10 @@ export class BudgetFixedItem extends UserOwnedEntity {
   @ManyToOne(() => Budget, (budget) => budget.fixedItems, {
     onDelete: 'CASCADE',
   })
-  @JoinColumn({ name: 'budgetId' })
+  @JoinColumn([
+    { name: 'budgetId', referencedColumnName: 'id' },
+    { name: 'userId', referencedColumnName: 'userId' },
+  ])
   budget?: Relation<Budget>;
 
   @Column({ type: 'varchar', length: FIXED_ITEM_NAME_MAX_LENGTH })

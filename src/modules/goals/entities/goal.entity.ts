@@ -21,15 +21,16 @@ export const GOALS_USER_PRIMARY_UNIQUE = 'UQ_goals_user_primary';
 )
 @Check('CHK_goals_target_amount', `"targetAmount" >= 1`)
 @Check('CHK_goals_saved_amount', `"savedAmount" >= 0`)
+@Check('CHK_goals_start_saved_amount', `"startSavedAmount" >= 0`)
 // savings ⇒ deadline wajib (D-03).
 @Check(
   'CHK_goals_savings_deadline',
   `"type" <> 'savings' OR "deadline" IS NOT NULL`,
 )
-// spending_cap ⇒ tanpa deadline dan savedAmount = 0.
+// spending_cap ⇒ tanpa deadline, savedAmount = 0, dan startSavedAmount = 0.
 @Check(
   'CHK_goals_cap_shape',
-  `"type" <> 'spending_cap' OR ("deadline" IS NULL AND "savedAmount" = 0)`,
+  `"type" <> 'spending_cap' OR ("deadline" IS NULL AND "savedAmount" = 0 AND "startSavedAmount" = 0)`,
 )
 export class Goal extends UserOwnedEntity {
   @Column({ type: 'varchar', length: 16 })
@@ -45,6 +46,14 @@ export class Goal extends UserOwnedEntity {
   /** Selalu 0 untuk spending_cap (CHECK). */
   @Column({ type: 'bigint', default: 0, transformer: bigintTransformer })
   savedAmount: number;
+
+  /**
+   * `savedAmount` saat target dibuat (A-19): setoran = `savedAmount - startSavedAmount`, dasar laju
+   * `estimatedDate`. Tidak ada CHECK `<= savedAmount`: pengguna boleh mengoreksi `savedAmount`
+   * turun, dan service yang menentukan apakah `startSavedAmount` ikut disesuaikan.
+   */
+  @Column({ type: 'bigint', default: 0, transformer: bigintTransformer })
+  startSavedAmount: number;
 
   /** Format `YYYY-MM-DD` (driver `pg` mengembalikan kolom `date` sebagai string). */
   @Column({ type: 'date', nullable: true })

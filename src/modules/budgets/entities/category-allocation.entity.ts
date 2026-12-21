@@ -33,7 +33,10 @@ export class CategoryAllocation extends UserOwnedEntity {
   @ManyToOne(() => Budget, (budget) => budget.allocations, {
     onDelete: 'CASCADE',
   })
-  @JoinColumn({ name: 'budgetId' })
+  @JoinColumn([
+    { name: 'budgetId', referencedColumnName: 'id' },
+    { name: 'userId', referencedColumnName: 'userId' },
+  ])
   budget?: Relation<Budget>;
 
   @Index()

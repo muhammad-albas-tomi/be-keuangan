@@ -9,11 +9,18 @@ import { BudgetFixedItem } from './budget-fixed-item.entity';
 export const BUDGETS_USER_PERIOD_UNIQUE = 'UQ_budgets_user_period';
 
 /**
+ * Target FK komposit `(budgetId, userId)` pada anak: DB menolak anak yang `userId`-nya berbeda
+ * dari pemilik anggaran (defense-in-depth isolasi pengguna, D-15).
+ */
+export const BUDGETS_ID_USER_UNIQUE = 'UQ_budgets_id_user';
+
+/**
  * Anggaran satu periode (D-08, K-5): periode eksplisit `[periodStart, periodEnd]`, sehingga
  * mengganti `periodStartDay` tidak mengubah periode yang sedang berjalan.
  */
 @Entity('budgets')
 @Unique(BUDGETS_USER_PERIOD_UNIQUE, ['userId', 'periodStart'])
+@Unique(BUDGETS_ID_USER_UNIQUE, ['id', 'userId'])
 @Check('CHK_budgets_period_order', `"periodEnd" >= "periodStart"`)
 @Check('CHK_budgets_income', `"income" IS NULL OR "income" >= 0`)
 @Check('CHK_budgets_fixed_total', `"fixedTotal" >= 0`)
