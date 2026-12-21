@@ -6,6 +6,7 @@ import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { apiReference } from '@scalar/nestjs-api-reference';
 import { AppModule } from './app.module';
 import { configureApp } from './bootstrap/configure-app';
+import { scrubSensitiveRequestData } from './bootstrap/sentry';
 import { EnvironmentVariables } from './config/env.validation';
 
 async function bootstrap() {
@@ -13,7 +14,9 @@ async function bootstrap() {
 
   Sentry.init({
     dsn: process.env.DSN_SENTRY,
-    sendDefaultPii: true,
+    // Tanpa PII bawaan (IP, cookie, header); `beforeSend` menyaring sisanya (D-21).
+    sendDefaultPii: false,
+    beforeSend: scrubSensitiveRequestData,
     environment: process.env.NODE_ENV || 'development',
   });
 

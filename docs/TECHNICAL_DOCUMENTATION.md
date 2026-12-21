@@ -6,7 +6,7 @@ Dokumen hidup. Perbarui setiap ada perubahan arsitektural: auth flow, worker/cro
 - NestJS 11, TypeORM 0.3, PostgreSQL 17, Node 24, pnpm 12.
 - Scaffold: `nest new` (CLI 11) + `lzn init` (LazyNest 1.5.0).
 - Dokumentasi API: Swagger → Scalar di `GET /api/iqro`. Versi URI default `1`, prefix `api`, jadi semua rute ada di `/api/v1/*`.
-- Monitoring: Sentry/GlitchTip (`DSN_SENTRY`).
+- Monitoring: Sentry/GlitchTip (`DSN_SENTRY`), tanpa PII dan kredensial (§4.5).
 
 ## 2. Struktur
 ```
@@ -132,6 +132,14 @@ Filter (`AllExceptionFilter`) dan pipe (`BaseValidationPipe`) global didaftarkan
 - `test/setup-e2e.ts` juga mengunci `AUTH_COOKIE_SECURE=true` (env shell menang atas `.env`): tes mengasersi atribut `Secure` pada cookie refresh, sedangkan `.env` dev lokal boleh `false` untuk HTTP.
 - `testTypeOrmOptions(config)` diekspor agar tes yang memuat `AppModule` bisa mengganti koneksi DB (lihat §5.8).
 - Tutup app di `afterAll` dengan `await app.close()`.
+
+### 4.5 Pelaporan error (Sentry/GlitchTip) dan data sensitif (D-21)
+`main.ts` memanggil `Sentry.init` dengan `sendDefaultPii: false` dan `beforeSend: scrubSensitiveRequestData` (`src/bootstrap/sentry.ts`). Event error tidak boleh membawa kredensial pengguna:
+- `sendDefaultPii: false`: SDK tidak melampirkan IP, cookie, dan header default.
+- `beforeSend` (lapisan kedua, bila SDK tetap melampirkan data request): membuang header `cookie`/`set-cookie`/`authorization` (refresh token HttpOnly dan access token; nama header tidak peka kapitalisasi), `request.cookies`, dan field `password` dari body request (`DELETE /me`, register, login). Body berupa string JSON disaring per field; string non-JSON dibuang seluruhnya (`[Filtered]`).
+- Alasan: sebelumnya `sendDefaultPii: true` mengirim cookie (`refresh_token`) dan IP ke server pelaporan; ini data pribadi dan kredensial yang tidak boleh keluar dari sistem (UU PDP; selaras D-21 yang mengandalkan kontrol infrastruktur untuk data tersimpan, jadi data jangan bocor lewat jalur telemetri).
+- Konsekuensi: event tidak lagi memuat IP klien; korelasi insiden memakai `path`/`timestamp` di log. Field sensitif **baru** (mis. token reset sandi) wajib ditambahkan ke `FILTERED_BODY_FIELDS`/`FILTERED_HEADERS` di `sentry.ts`.
+- Uji: `src/bootstrap/sentry.spec.ts`.
 
 ## 5. Autentikasi
 Target desain: DECISIONS D-18, D-19, D-20, D-12 (`refresh_tokens`), D-25. Fondasi guard (§5.1) dari S1-BE-3; alur register/login/refresh/logout (§5.2–§5.7) dari S1-BE-4.
