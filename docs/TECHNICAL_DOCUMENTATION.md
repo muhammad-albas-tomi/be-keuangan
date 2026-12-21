@@ -24,6 +24,7 @@ src/
     accounts/    # F04 akun/dompet: CRUD, arsip via PATCH (S1-BE-6); saldo F04-4 dan DELETE /accounts/:id (S2-BE-6, §8.2)
     transactions/ # F05: entitas + enum (S2-BE-2, §7.7); TransactionWriter dan flexibleSpent (S2-BE-4, §8.4); tanpa controller
     sync/        # entitas SyncReceipt (S2-BE-2, §7.8); POST/GET /sync/transactions (S2-BE-5, §8.6)
+    allocations/ # F06 amplop: PUT jatah dan POST pindah di budgets/current/allocations (S2-BE-9, §8.7)
     budgets/     # entitas perencanaan (S2-BE-3, §7.9 s.d. §7.10); GET/PUT /budgets/current (S2-BE-7, §8.5)
     goals/       # entitas Goal (S2-BE-3, §7.11); service dan endpoint menyusul di S2-BE-8
   shared/
@@ -709,6 +710,34 @@ Mengapa kunci sebelum cek receipt: dua push serentak yang membawa `clientId` sam
 - Pull **tanpa kunci**. Aman karena commit per pengguna berurutan sama dengan `syncSeq` (kunci di push): baris dengan `syncSeq` n hanya terlihat setelah semua baris `syncSeq` < n milik pengguna itu commit, jadi kursor yang sudah melewati n tidak pernah mendahului baris yang belum commit. Baris yang diubah/dihapus muncul sekali, di posisi `syncSeq` terbarunya. Celah `syncSeq` (nextval yang dibatalkan) tidak memengaruhi apa pun.
 
 **Uji (`test/sync.e2e-spec.ts`, 47 tes).** Setiap status; urutan hasil dengan operasi rusak di tengah (string, `null`, `{}`, id bukan UUID); batch dikirim ulang → semua `duplicate` tanpa pergeseran `version`/`syncSeq` dan jumlah baris/receipt tetap; update dikirim ulang setelah perubahan lain; receipt `rejected` dan `conflict` tidak diterapkan belakangan; `clientId` ganda di satu batch; `baseVersion` basi dan di depan; hapus menang (termasuk `baseVersion` cocok); edit vs hapus; hapus idempoten; batas 100/101/0 dan amplop; **dua push serentak** dengan batch sama (tiap operasi `created` tepat sekali) dan berbeda (`syncSeq` unik, pull berhalaman lengkap dan berurutan); create `id` sama serentak dari dua perangkat; **pull tidak melihat baris sebelum commit yang di depannya** (satu transaksi menahan kunci setelah mengambil `syncSeq`, push kedua antre di kunci dibuktikan lewat `pg_locks`, pull di antaranya kosong, setelah commit urutan benar); pengguna berbeda tidak saling memblokir; tombstone di pull; `cursorInvalid` dan `limit`; isolasi pengguna (pull, `id`, `clientId`, akun milik orang lain); 401 tanpa token dan token pengguna terhapus. Mutasi yang dicoba untuk memastikan tes menangkap bug: menghapus `lockUserWrites` dari push (2 tes gagal) dan membalas semua receipt sebagai `duplicate` (4 tes gagal).
+
+### 8.7 Amplop `PUT /budgets/current/allocations/:categoryId` dan `POST .../move` (F06-3, F06-5, D-11, S2-BE-9)
+
+`AllocationsModule` (`src/modules/allocations/`) mengimpor `BudgetsModule` (periode berjalan dan `BudgetsService.toDto`) dan didaftarkan di `AppModule` oleh S2-BE-5. Controller-nya di `budgets/current/allocations`, terpisah dari `BudgetsController` (`budgets/current`), jadi tidak ada tabrakan rute. Query lewat `EntityManager`, tanpa `TypeOrmModule.forFeature`.
+
+| Rute | Perilaku |
+| --- | --- |
+| `PUT /budgets/current/allocations/:categoryId` | Body `{ amount: number \| null }` (`amount` wajib dikirim; int 1..MAX_SAFE, atau `null` = hapus jatah). `200 {data: BudgetDto}`. |
+| `POST /budgets/current/allocations/move` | Body `{ fromCategoryId, toCategoryId, amount }` (UUID, UUID, int 1..MAX_SAFE). `200` (bukan 201) `{data: BudgetDto}`. |
+
+### Transaksi dan penguncian
+Setiap tulis berjalan dalam satu `dataSource.transaction`: (1) `lockUserWrites(manager, userId)`, (2) `BudgetsService.findCurrent(userId, manager)` (menyalin periode lazy bila hari ini sudah melewati periode terakhir; `null` → 404 `budgetNotFound`), (3) `SELECT ... FOR UPDATE` baris anggaran (sama seperti `PUT /budgets/current`). Cek Σ ≤ F dan penulisannya tidak bisa disalip tulis jatah lain. Pindah memakai dua update (asal, tujuan) di transaksi yang sama. Respons memakai `toDto` di transaksi yang sama.
+
+### Aturan tulis jatah
+- Kategori harus milik pengguna; kategori pengguna lain atau tidak ada sama-sama `404 notFound` (`attr: categoryId`, `fromCategoryId`, atau `toCategoryId`).
+- `amount: null` menghapus baris (idempoten; boleh juga untuk kategori yang kini bukan fleksibel, sebagai pembersih sisa jatah lama, dan tanpa `income`).
+- `amount` non-null: kategori harus `kind = flexible` (`400 categoryNotFlexible`, `attr: categoryId`), `income` terisi (`400 incomeRequired`), dan Σ setelah perubahan ≤ `max(F, 0)` (`400 allocationExceedsFund`, `attr: amount`). Batas `max(F, 0)` identik dengan `overAllocated` di `toDto`: F negatif berarti jatah apa pun ditolak.
+- Cek Σ ≤ F hanya berlaku bila jatah kategori itu **naik**. Menurunkan jatah selalu diterima, supaya pengguna yang `overAllocated` (F turun sesudah jatah ditulis) bisa membereskan jatah satu per satu tanpa harus langsung lolos di bawah F (D-11: peringatan, tidak memblokir). Selisih kecil dari kalimat kontrak §3.5.
+- Kategori yang diarsip diterima (A-16).
+
+### Aturan pindah
+- `fromCategoryId = toCategoryId` → `400 allocationSameCategory` (`attr: toCategoryId`; dicek sebelum akses DB).
+- Kedua kategori milik pengguna (404 `notFound`) dan fleksibel (`400 categoryNotFlexible`, `attr` = sisi yang salah).
+- `amount ≤ jatah asal` (asal tanpa jatah dihitung 0), selain itu `400 allocationInsufficient` (`attr: amount`). Σ tidak berubah, jadi tidak dicek terhadap F dan tidak butuh `income`.
+- Jatah asal yang habis dihapus (tidak ada baris `amount = 0`; CHECK `amount >= 1`); jatah tujuan dibuat bila belum ada.
+
+### Uji
+`test/allocations.e2e-spec.ts` (jam dibekukan seperti `budgets.e2e-spec.ts`): Σ = F tepat vs +1, F negatif, income null, kategori tetap, IDOR (PUT dan move, kedua sisi), validasi body/param, `overAllocated` setelah `PUT /budgets/current` menurunkan income, salin periode lazy sebelum tulis, serta balapan dua PUT / dua pindah serentak (tepat satu lolos).
 
 ## 9. Selisih dokumentasi API (Scalar `/api/iqro`) vs kontrak §2 breakdown (S1-BE-9)
 Dokumen OpenAPI dihasilkan dari kode (`SwaggerModule.createDocument`) dan dibandingkan dengan kontrak §2 Sprint 1. **Semua 12 baris endpoint (15 operasi) ada dan perilakunya sesuai kontrak** (diuji e2e). Selisih di bawah hanya di **dokumentasi** Scalar, bukan perilaku runtime, kecuali dicatat lain. Kolom "Status": `diperbaiki` = sudah dibereskan di S1-BE-9; `terbuka` = file milik subtask lain/`src/common`, dilaporkan ke tech lead.
