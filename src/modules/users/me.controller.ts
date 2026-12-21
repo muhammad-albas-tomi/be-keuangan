@@ -1,24 +1,62 @@
-import { Body, Controller, Get, Patch, UseGuards } from '@nestjs/common';
-import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  HttpCode,
+  HttpStatus,
+  Patch,
+  Res,
+  UseGuards,
+} from '@nestjs/common';
+import {
+  ApiBadRequestResponse,
+  ApiBearerAuth,
+  ApiConflictResponse,
+  ApiExtraModels,
+  ApiNoContentResponse,
+  ApiOkResponse,
+  ApiOperation,
+  ApiTags,
+  ApiTooManyRequestsResponse,
+  ApiUnauthorizedResponse,
+  getSchemaPath,
+} from '@nestjs/swagger';
 import { plainToInstance } from 'class-transformer';
+import type { Response } from 'express';
 import { BaseSuccessResponse } from 'src/common/bases/base.response';
-import { DetailSwaggerExample } from 'src/common/swagger/swagger-example.response';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { AuthThrottle } from '../auth/security/auth-throttle';
+import { SessionService } from '../auth/session/session.service';
+import { DeleteAccountDto } from './dto/delete-account.dto';
 import { ResponseUserDto } from './dto/response-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
 import { UsersService } from './users.service';
 
-/** Profil pengguna yang sedang masuk (kontrak §2.3 #5–#6). Tanpa `:id`: id dari token. */
+const USER_SCHEMA = {
+  properties: { data: { $ref: getSchemaPath(ResponseUserDto) } },
+};
+
+const NOT_AUTHENTICATED =
+  '`notAuthenticated` (tanpa Bearer) atau `tokenInvalid` (token rusak/kedaluwarsa, atau akun sudah dihapus)';
+
+/** Profil dan akun pengguna yang sedang masuk (kontrak §2.3 #5–#7). Tanpa `:id`: id dari token. */
 @Controller('me')
 @ApiTags('Me')
 @ApiBearerAuth()
+@ApiExtraModels(ResponseUserDto)
 @UseGuards(JwtAuthGuard)
 export class MeController {
-  constructor(private readonly usersService: UsersService) {}
+  constructor(
+    private readonly usersService: UsersService,
+    private readonly sessionService: SessionService,
+  ) {}
 
   @Get()
-  @DetailSwaggerExample(ResponseUserDto, 'Mengambil profil pengguna')
+  @ApiOperation({ summary: 'Mengambil profil pengguna' })
+  @ApiOkResponse({ schema: USER_SCHEMA })
+  @ApiUnauthorizedResponse({ description: NOT_AUTHENTICATED })
   async findMe(
     @CurrentUser('id') userId: string,
   ): Promise<BaseSuccessResponse<ResponseUserDto>> {
@@ -31,7 +69,14 @@ export class MeController {
   }
 
   @Patch()
-  @DetailSwaggerExample(ResponseUserDto, 'Mengubah profil pengguna')
+  @ApiOperation({ summary: 'Mengubah profil pengguna' })
+  @ApiOkResponse({ schema: USER_SCHEMA })
+  @ApiBadRequestResponse({
+    description:
+      '`validationError`: `isTimeZone`, `min`/`max`, `matches`, `whitelistValidation`, dst.',
+  })
+  @ApiUnauthorizedResponse({ description: NOT_AUTHENTICATED })
+  @ApiConflictResponse({ description: '`usernameTaken`' })
   async updateMe(
     @CurrentUser('id') userId: string,
     @Body() dto: UpdateUserDto,
@@ -42,5 +87,37 @@ export class MeController {
         excludeExtraneousValues: true,
       }),
     };
+  }
+
+  /**
+   * Hapus akun permanen (D-20). `JwtAuthGuard` (level controller) berjalan lebih dulu daripada
+   * `AuthThrottle()`, sehingga hanya request ber-Bearer yang dihitung throttle; guard keduanya
+   * berjalan sebelum validasi body. Cookie refresh dihapus hanya bila penghapusan berhasil.
+   */
+  @Delete()
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @AuthThrottle()
+  @ApiOperation({
+    summary:
+      'Hapus akun permanen (konfirmasi sandi); semua data pengguna ikut terhapus',
+  })
+  @ApiNoContentResponse({
+    description: 'Akun terhapus; cookie refresh dihapus.',
+  })
+  @ApiBadRequestResponse({
+    description:
+      '`validationError`: `password` kosong/tidak ada, properti lain',
+  })
+  @ApiUnauthorizedResponse({
+    description: '`reauthFailed` (sandi salah), ' + NOT_AUTHENTICATED,
+  })
+  @ApiTooManyRequestsResponse({ description: '`tooManyRequests`' })
+  async deleteMe(
+    @CurrentUser('id') userId: string,
+    @Body() dto: DeleteAccountDto,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<void> {
+    await this.usersService.deleteAccount(userId, dto.password);
+    this.sessionService.clear(res);
   }
 }

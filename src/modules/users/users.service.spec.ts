@@ -1,5 +1,6 @@
 import { HttpException } from '@nestjs/common';
 import { QueryFailedError } from 'typeorm';
+import { PasswordService } from '../auth/password/password.service';
 import {
   User,
   USERS_EMAIL_UNIQUE,
@@ -38,15 +39,25 @@ function errorBody(error: unknown): { status: number; body: unknown } {
 }
 
 describe('UsersService', () => {
-  let repository: { findOneBy: jest.Mock; update: jest.Mock };
+  let repository: {
+    findOneBy: jest.Mock;
+    update: jest.Mock;
+    delete: jest.Mock;
+  };
+  let passwords: { verify: jest.Mock };
   let service: UsersService;
 
   beforeEach(() => {
     repository = {
       findOneBy: jest.fn(),
       update: jest.fn().mockResolvedValue({ affected: 1 }),
+      delete: jest.fn().mockResolvedValue({ affected: 1 }),
     };
-    service = new UsersService(repository as unknown as UsersRepository);
+    passwords = { verify: jest.fn() };
+    service = new UsersService(
+      repository as unknown as UsersRepository,
+      passwords as unknown as PasswordService,
+    );
   });
 
   describe('findProfileOrFail', () => {
@@ -66,6 +77,57 @@ describe('UsersService', () => {
         status: 401,
         body: { code: 'tokenInvalid', attr: null },
       });
+    });
+  });
+
+  describe('deleteAccount', () => {
+    it('sandi cocok → verifikasi terhadap hash tersimpan, lalu DELETE berdasarkan id token', async () => {
+      repository.findOneBy.mockResolvedValue(makeUser());
+      passwords.verify.mockResolvedValue(true);
+
+      await expect(
+        service.deleteAccount(USER_ID, 'rahasia-sekali'),
+      ).resolves.toBeUndefined();
+      expect(passwords.verify).toHaveBeenCalledWith('hash', 'rahasia-sekali');
+      expect(repository.delete).toHaveBeenCalledWith({ id: USER_ID });
+    });
+
+    it('sandi salah → 401 reauthFailed tanpa DELETE', async () => {
+      repository.findOneBy.mockResolvedValue(makeUser());
+      passwords.verify.mockResolvedValue(false);
+
+      const error: unknown = await service
+        .deleteAccount(USER_ID, 'salah')
+        .catch((e: unknown) => e);
+      expect(errorBody(error)).toMatchObject({
+        status: 401,
+        body: { code: 'reauthFailed', attr: null },
+      });
+      expect(repository.delete).not.toHaveBeenCalled();
+    });
+
+    it('user sudah tidak ada → 401 tokenInvalid, tanpa verifikasi maupun DELETE', async () => {
+      repository.findOneBy.mockResolvedValue(null);
+
+      const error: unknown = await service
+        .deleteAccount(USER_ID, 'apa-saja')
+        .catch((e: unknown) => e);
+      expect(errorBody(error)).toMatchObject({
+        status: 401,
+        body: { code: 'tokenInvalid' },
+      });
+      expect(passwords.verify).not.toHaveBeenCalled();
+      expect(repository.delete).not.toHaveBeenCalled();
+    });
+
+    it('terhapus serentak (0 baris) → tetap selesai tanpa error', async () => {
+      repository.findOneBy.mockResolvedValue(makeUser());
+      passwords.verify.mockResolvedValue(true);
+      repository.delete.mockResolvedValue({ affected: 0 });
+
+      await expect(
+        service.deleteAccount(USER_ID, 'rahasia-sekali'),
+      ).resolves.toBeUndefined();
     });
   });
 

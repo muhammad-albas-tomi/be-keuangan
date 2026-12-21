@@ -18,7 +18,7 @@ src/
   modules/       # modul fitur (pola LazyNest)
     auth/        # auth-core.module.ts (JWT global), guards/, decorators/ (S1-BE-3);
                  # AuthModule: register/login/refresh/logout, session/, password/, security/ (S1-BE-4, §5)
-    users/       # entities/user.entity.ts, UsersModule, MeController (GET/PATCH /me), validators/is-time-zone.validator.ts
+    users/       # entities/user.entity.ts, UsersModule, MeController (GET/PATCH/DELETE /me), validators/is-time-zone.validator.ts
     categories/  # F06 kategori: CRUD tanpa DELETE, arsip via PATCH, seedDefaults (S1-BE-5)
     accounts/    # F04 akun/dompet: CRUD tanpa DELETE, arsip via PATCH (S1-BE-6)
   shared/
@@ -53,8 +53,14 @@ Temuan saat `lzn init` di proyek Nest 11, dan perbaikannya:
 | `IJwtPayload` bawaan `{ id, username, role }`; `BaseService` mengisi `createdBy/updatedBy/deletedBy` dari `user.username` | Tidak cocok dengan token proyek (tanpa role; username bisa diubah lewat `PATCH /me`) | `IJwtPayload = { id, email }` (isi `req.user`). Audit `createdBy/updatedBy/deletedBy` = `user.id` (stabil) |
 | `@nestjs/jwt@12` ESM-only (`"type": "module"`) | Jest (CJS) gagal memuatnya | Dipin `@nestjs/jwt@^11` (lini Nest 11, CJS) |
 | `PaginationDto.limit` tanpa batas atas; `page`/`limit` memakai `IsNumber` | Klien bisa meminta seluruh tabel (`limit=1000000`); pecahan lolos | `@IsInt() @Min(1)` untuk keduanya, `@Max(100)` untuk `limit` (kontrak §2.1: 1–100) |
+| `BaseValidationPipe` menerima `value` `undefined` bila request tanpa body | `plainToInstance(metatype, undefined)` mengembalikan `undefined`, `validate()` melempar → 500 (login, `PATCH`/`DELETE /me`, dst. tanpa body) | `plainToInstance(metatype, value ?? {})` → 400 `validationError` per field (S1-BE-9) |
 
 ### 3.1 Pola entitas milik pengguna (D-15)
+- **Aturan baku (D-15, D-20; berlaku untuk Sprint 2 dan seterusnya):** setiap tabel yang menyimpan data milik pengguna (transaksi, target, notifikasi, perangkat push, dst.) **wajib** `extends UserOwnedEntity`, sehingga FK `userId → users(id)` berstatus `ON DELETE CASCADE`. `DELETE /me` (§5.9) hanya menghapus baris `users` dan bergantung sepenuhnya pada cascade: tabel milik pengguna tanpa FK cascade membuat data tertinggal setelah akun dihapus (pelanggaran UU PDP) atau membuat `DELETE` gagal 23503. Konsekuensinya:
+  - Jangan memakai FK `ON DELETE RESTRICT`/`NO ACTION`/`SET NULL` ke `users`, dan jangan menyimpan `userId` sebagai kolom polos tanpa FK.
+  - Tabel anak dari tabel milik pengguna (mis. baris detail transaksi) boleh cascade lewat induknya, tetapi tetap harus ber-cascade sampai ke `users`.
+  - Setiap migrasi tabel baru wajib memuat `FOREIGN KEY … REFERENCES "users"("id") ON DELETE CASCADE`; tambahkan tabelnya ke tes `test/account-deletion.e2e-spec.ts` (hitung 0 baris setelah hapus akun) dan ke §7.6.
+  - Pengecualian hanya untuk data yang **sengaja** dipertahankan setelah akun dihapus; harus dicatat sebagai keputusan baru di `DECISIONS.md` dan di §7.6.
 - **Entitas** `extends UserOwnedEntity`: kolom `userId uuid` ber-indeks + `@ManyToOne(() => User, { onDelete: 'CASCADE' })` (relasi `user`). Hard delete D-20 cukup `DELETE FROM users`; semua baris milik pengguna ikut terhapus oleh FK.
 - **Service** `extends UserScopedService<T>`; constructor memanggil `super(repository)`. Antarmuka (beku, §2.6 breakdown Sprint 1):
   - `findAllForUser(userId, query: QueryParameterDto, where?)` → `[T[], number]`. `where` digabung dengan `userId` (`userId` selalu menang). Memakai `page`, `limit`, `isPaginate`, `orderBy`; `search`, `withDeleted`, `onlyDeleted` **diabaikan**.
@@ -141,7 +147,7 @@ Target desain: DECISIONS D-18, D-19, D-20, D-12 (`refresh_tokens`), D-25. Fondas
   | Token bukan JWT, tanda tangan salah, kedaluwarsa, `alg` bukan HS256, atau klaim `sub`/`email` tidak ada | 401 `tokenInvalid` |
   | Valid | `req.user = { id: sub, email }` (`IJwtPayload`) |
 
-  Skema `Bearer` tidak peka huruf besar/kecil. Guard **tidak** membaca DB (stateless); token tetap berlaku sampai `exp` walau user sudah dihapus. Rute yang butuh user ada harus memuatnya lewat service (404/401 sesuai kontrak).
+  Skema `Bearer` tidak peka huruf besar/kecil. Guard **tidak** membaca DB (stateless); token tetap berlaku sampai `exp` walau user sudah dihapus. Rute yang butuh user ada harus memuatnya lewat service (404/401 sesuai kontrak). Perilaku nyata untuk access token milik akun yang sudah dihapus: §5.9.
   Bentuk error: `{ type: "clientError", errors: [{ code, detail, attr: null }], path, timestamp }`.
 - **`@CurrentUser()`** (`src/modules/auth/decorators/current-user.decorator.ts`): `@CurrentUser() user: IJwtPayload` atau `@CurrentUser('id') userId: string`. **Fail-closed:** dipakai tanpa `JwtAuthGuard` → 500, bukan `undefined` (mencegah query tanpa filter `userId`, D-15). Ambil `userId` hanya dari sini, jangan dari body.
 - **Validasi body:** properti yang tidak dideklarasikan DTO → 400 `{ type: "validationError", errors: [{ code: "whitelistValidation", detail, attr: "<properti>" }] }` (lihat §3).
@@ -207,7 +213,7 @@ Target desain: DECISIONS D-18, D-19, D-20, D-12 (`refresh_tokens`), D-25. Fondas
 - **`OriginAllowlistGuard`** dipasang pada `refresh` dan `logout` (rute yang diautentikasi cookie): header `Origin` wajib ada dan **sama persis** dengan salah satu `CORS_ORIGINS` (skema, host, port; tanpa trailing slash). Tidak ada, `null`, atau berbeda → **403 `originNotAllowed`** (`type: clientError`) sebelum handler berjalan, jadi token tidak dirotasi/dicabut. Ini lapisan CSRF di atas `SameSite=Strict`.
 
 ### 5.6 Throttle
-- `ThrottlerModule.forRootAsync` (modul global dari `@nestjs/throttler`) diimpor **di dalam `AuthModule`**; tidak ada `APP_GUARD`, jadi hanya rute ber-`@AuthThrottle()` yang dibatasi: register, login, dan (S1-BE-9) `DELETE /me`. `refresh`/`logout` tidak dibatasi.
+- `ThrottlerModule.forRootAsync` (modul global dari `@nestjs/throttler`) diimpor **di dalam `AuthModule`**; tidak ada `APP_GUARD`, jadi hanya rute ber-`@AuthThrottle()` yang dibatasi: register, login, dan `DELETE /me` (§5.9). `refresh`/`logout` tidak dibatasi.
 - Batas: `THROTTLE_AUTH_LIMIT` request per `THROTTLE_AUTH_TTL_SECONDS` per IP (`req.ip`, mengikuti `TRUST_PROXY`), dihitung **terpisah per rute**. Penghitungan terjadi di guard, sebelum validasi body.
 - Lewat batas → **429 `tooManyRequests`** (`type: clientError`) + header `Retry-After` (detik). `AuthThrottlerGuard` meng-override `throwThrottlingException` karena `ThrottlerException` bawaan (string) akan diformat filter global sebagai `internalServerError`.
 - Throttler memakai nama `default` supaya header standar (`Retry-After`, `X-RateLimit-*`) tanpa sufiks.
@@ -228,6 +234,31 @@ Target desain: DECISIONS D-18, D-19, D-20, D-12 (`refresh_tokens`), D-25. Fondas
 - **Registrasi modul:** `AppModule` mengimpor `AuthCoreModule`, `AuthModule`, `UsersModule`, `AccountsModule`, `CategoriesModule`. Ini registrasi modul terakhir Sprint 1.
 - **Uji:** unit `user-provisioning.service.spec.ts`; e2e `test/auth.e2e-spec.ts` (register → 11 kategori milik pengguna itu saja; username bentrok tidak menambah baris user/kategori/token; `seedDefaults` dipaksa gagal → rollback penuh dan 500; dua register serentak) dan `test/app.e2e-spec.ts` (smoke lewat `AppModule` asli).
 - **Smoke `AppModule`:** `typeOrmConfig()` asli memuat entitas/migrasi dari `dist` dan DB dev, sehingga `jest.mock('src/database/database')` menggantinya dengan `testTypeOrmOptions` (DB uji, entitas/migrasi dari `src`). Selebihnya `AppModule`, provider global, dan `configureApp` asli. Tes memeriksa 10 rute terlindungi → 401 `notAuthenticated` (bukan 404 bila modul tidak terdaftar), rute `/auth/*` aktif, rute tak dikenal 404, dan alur register → `/me` → 11 kategori.
+
+### 5.9 Hapus akun `DELETE /me` (F01-5, D-20, D-25, S1-BE-9)
+`MeController.deleteMe` → `UsersService.deleteAccount(userId, password)`. `UsersModule` mengimpor `AuthModule` untuk `PasswordService`, `SessionService.clear`, dan opsi throttler `AuthThrottle()`.
+
+- **Request:** `DELETE /api/v1/me`, `Authorization: Bearer`, body JSON `{ "password": string }` (`DeleteAccountDto`: `isString`, `isNotEmpty`, `maxLength` 128; tanpa trim dan tanpa panjang minimum, sama seperti login). Properti lain → 400 `whitelistValidation`; body kosong/tanpa body → 400 pada `password`.
+- **Respons:** **204** tanpa body + `Set-Cookie: refresh_token=; Max-Age=0; …` (atribut sama dengan §5.4). Error: 400 validasi; 401 `notAuthenticated` / `tokenInvalid` (token rusak, kedaluwarsa, atau akun sudah tidak ada); 401 **`reauthFailed`** (sandi salah; kode ini berbeda dari `tokenInvalid` supaya FE tidak menjalankan alur refresh/logout padahal sesi sah); 429 `tooManyRequests`.
+- **Urutan guard:** `JwtAuthGuard` (level controller) → `AuthThrottlerGuard` (level rute) → validasi body → handler. Jadi request tanpa/dengan token rusak tidak menambah hitungan throttle, dan request ber-token dihitung **sebelum** validasi body maupun argon2. Hitungan per rute per IP (`THROTTLE_AUTH_LIMIT`/`THROTTLE_AUTH_TTL_SECONDS`), terpisah dari login/register. Percobaan sandi lewat batas → 429 walau sandi benar.
+- **Alur service:**
+  1. Muat user dari `userId` token (`findProfileOrFail`; tidak ada → 401 `tokenInvalid` tanpa argon2).
+  2. `PasswordService.verify(user.passwordHash, password)`; salah → 401 `reauthFailed`, tidak ada yang berubah dan cookie tidak disentuh.
+  3. `DELETE FROM users WHERE id = $userId` (`Repository.delete`, hard delete; **bukan** `softDelete`, UU PDP). Satu statement `DELETE` bersifat atomik di Postgres: baris `users` dan semua baris cascade-nya (`refresh_tokens`, `accounts`, `categories`, dan tabel S2+ lewat aturan §3.1) hilang bersama atau sama sekali tidak, sehingga tidak dibungkus transaksi eksplisit. Menghapus 0 baris (dua `DELETE /me` serentak yang sama-sama lolos verifikasi) tetap berhasil.
+  4. Controller memanggil `SessionService.clear(res)` hanya setelah penghapusan sukses, lalu 204.
+- **`userId` hanya dari token:** tidak ada `userId` di body/path; sandi pengguna lain tidak bisa dipakai menghapus akun sendiri, dan token tidak bisa menghapus akun lain.
+- **Email/username langsung bebas** dipakai register ulang (tidak ada sisa soft delete).
+- **Perilaku access token akun yang sudah dihapus** (guard stateless, token hidup sampai `exp` ≤ 15 menit; refresh token ikut terhapus sehingga sesi tidak bisa diperpanjang):
+
+  | Rute | Hasil |
+  | --- | --- |
+  | `GET/PATCH/DELETE /me` | 401 `tokenInvalid` (`findProfileOrFail`) |
+  | `POST /auth/refresh` dengan cookie lama | 401 `refreshTokenInvalid` (baris token sudah terhapus) |
+  | `POST /auth/login` | 401 `invalidCredentials` |
+  | `GET /accounts`, `GET /categories` | 200 daftar kosong |
+  | `POST /accounts`, `POST /categories` | **500** `internalServerError` (INSERT melanggar FK `userId`, 23503; filter global tidak memetakannya). **Celah terbuka**, menunggu keputusan tech lead (opsi: guard memuat user, atau pemetaan 23503 → 401 `tokenInvalid`). Belum dikunci oleh tes. |
+
+- **Uji:** unit `users.service.spec.ts` (`deleteAccount`); e2e `test/account-deletion.e2e-spec.ts`: 0 baris milik pengguna di `users`/`refresh_tokens`/`accounts`/`categories` (termasuk dua family refresh) dan data pengguna lain utuh, hard delete (tanpa `deletedAt`), cookie dihapus, sesi lama tak berguna (me/refresh/login/ulang DELETE), email dan username bisa didaftarkan ulang, sandi salah (tanpa trim, peka kapitalisasi) tidak menghapus apa pun, sandi pengguna lain ditolak, tanpa token 401, token tanpa user 401, validasi body, throttle 429 dan hitungan terpisah dari login.
 
 ## 6. Engine batas harian
 
@@ -286,7 +317,7 @@ Migrasi `src/database/migrations/1797834267529-CreateUsers.ts`.
 | --- | --- | --- |
 | `id` | uuid PK | `uuid_generate_v4()` (ekstensi `uuid-ossp`, dibuat oleh migrasi bila belum ada) |
 | `createdAt`, `updatedAt` | timestamptz | default `now()` |
-| `deletedAt` | timestamptz null | warisan `BaseEntity`; tidak dipakai (hapus akun = hard delete, D-20) |
+| `deletedAt` | timestamptz null | warisan `BaseEntity`; tidak dipakai (hapus akun = `DELETE` sungguhan, D-20, §5.9) |
 | `createdBy`, `updatedBy`, `deletedBy` | varchar null | warisan `BaseEntity` (berisi `user.id`, §3) |
 | `email` | varchar(254) | unik `UQ_users_email`; `CHECK CHK_users_email_lowercase` (`email = lower(email)`) → unik case-insensitive |
 | `username` | varchar(30) | unik `UQ_users_username`; `CHECK CHK_users_username_pattern` (`~ '^[a-z0-9_.]{3,30}$'`) → hanya lowercase, sehingga unik case-insensitive (D-25) |
@@ -297,7 +328,7 @@ Migrasi `src/database/migrations/1797834267529-CreateUsers.ts`.
 
 - **Keunikan username/email** memakai unique constraint biasa (`UQ_users_username`, `UQ_users_email`), **bukan** indeks unik `lower(...)` seperti rencana awal. Setara karena CHECK memaksa nilai tersimpan lowercase; aplikasi wajib menormalisasi (`normalizeUsername`, email `trim().toLowerCase()`) sebelum menyimpan/mencari.
 - Nama constraint unik diekspor dari `user.entity.ts` (`USERS_EMAIL_UNIQUE`, `USERS_USERNAME_UNIQUE`) untuk memetakan 23505 (`error.constraint`) ke `emailTaken` / `usernameTaken`.
-- Tabel milik pengguna lain mengacu `users(id)` lewat `UserOwnedEntity` dengan `ON DELETE CASCADE`.
+- Tabel milik pengguna lain mengacu `users(id)` lewat `UserOwnedEntity` dengan `ON DELETE CASCADE` (aturan baku S2+: §3.1; peta lengkap: §7.6).
 - Respons: `ResponseUserDto` (`src/modules/users/dto/response-user.dto.ts`) = `UserDto` kontrak: `id, email, username, name, timezone, periodStartDay, createdAt`. Pakai `plainToInstance(..., { excludeExtraneousValues: true })`.
 - Belum ada `notification_settings` (Sprint 4, migrasi tersendiri).
 
@@ -349,15 +380,29 @@ Migrasi `src/database/migrations/1797835323549-CreateAccounts.ts`. Entitas `Acco
 ### 7.5 Utilitas uji
 `test/utils/factories.ts`: `createUser(ds, overrides?)` menyimpan `User` dengan email/username acak unik. Default `passwordHash` = `UNUSABLE_PASSWORD_HASH` (bukan hash argon2, login selalu gagal); uji login wajib mengisi `passwordHash` hasil hash sendiri. Dipakai bersama `createTestApp` (§4.4): `createUser(app.get(DataSource), …)`.
 
-## 8. Modul fitur
-Semua modul fitur G2 terdaftar di `AppModule` (§5.8); e2e masing-masing memakai `createTestApp({ imports: [XModule] })`. Semua rute memakai `@UseGuards(JwtAuthGuard)` dan `@CurrentUser('id')`; `userId` tidak pernah diambil dari body.
+### 7.6 Peta kepemilikan data dan cascade hapus akun (D-15, D-20)
+Seluruh FK `userId → users(id)` di bawah ini `ON DELETE CASCADE` (diverifikasi oleh `test/account-deletion.e2e-spec.ts`). Tambahkan baris di sini dan di tes itu untuk setiap tabel milik pengguna baru (aturan §3.1).
 
-### 8.1 Profil `GET/PATCH /me` (F01-4, D-06, D-25, S1-BE-7)
-Modul `src/modules/users/` (`UsersModule`; mengekspor `UsersService` dan `UsersRepository`).
+| Tabel | Sprint | Kolom pemilik | Cascade | Dihapus saat `DELETE /me` |
+| --- | --- | --- | --- | --- |
+| `users` | 1 | `id` | – (baris yang dihapus) | ya |
+| `refresh_tokens` | 1 | `userId` | `ON DELETE CASCADE` | ya (semua family) |
+| `accounts` | 1 | `userId` | `ON DELETE CASCADE` | ya |
+| `categories` | 1 | `userId` | `ON DELETE CASCADE` | ya |
+| `transactions`, `goals`, `daily_snapshots`, `notification_settings`, push subscription (rencana S2–S4) | 2+ | `userId` | **wajib** `ON DELETE CASCADE` | wajib ya |
+
+Tabel tanpa `userId` yang berisi data pengguna tidak boleh ada; tabel referensi global (tanpa data pribadi) dikecualikan.
+
+## 8. Modul fitur
+Semua modul fitur G2 terdaftar di `AppModule` (§5.8); e2e masing-masing memakai `createTestApp({ imports: [XModule] })` (`UsersModule` sudah membawa `AuthModule` dan `CategoriesModule`). Semua rute memakai `@UseGuards(JwtAuthGuard)` dan `@CurrentUser('id')`; `userId` tidak pernah diambil dari body.
+
+### 8.1 Profil dan akun `GET/PATCH/DELETE /me` (F01-4, F01-5, D-06, D-25, S1-BE-7, S1-BE-9)
+Modul `src/modules/users/` (`UsersModule`; mengekspor `UsersService` dan `UsersRepository`; mengimpor `AuthModule`).
 
 - **`MeController`** (`@Controller('me')`, `JwtAuthGuard` di level controller): tanpa `:id`, `userId` hanya dari `@CurrentUser('id')`.
   - `GET /me` → 200 `{ data: UserDto }` (`ResponseUserDto`, `excludeExtraneousValues`; `passwordHash` tidak pernah keluar).
   - `PATCH /me` body `UpdateUserDto` `{ name?, username?, timezone?, periodStartDay? }` → 200 `{ data: UserDto }`.
+  - `DELETE /me` body `{ password }` → 204, hapus akun permanen (konfirmasi sandi, throttle): lihat §5.9.
 - **Validasi `UpdateUserDto`** (kode error = constraint pertama per field):
 
   | Field | Aturan | Kode |
@@ -411,3 +456,21 @@ E2E: `test/accounts.e2e-spec.ts`.
   Tidak idempoten: dipanggil sekali per pengguna; panggilan ulang gagal 23505 (bentrok nama).
 - Validasi Σ jatah ≤ F belum ada (S2).
 - **Uji:** `src/modules/categories/categories.service.spec.ts` (seed D-23, pemetaan 409), `test/categories.e2e-spec.ts` (IDOR GET/PATCH → 404, `userId` di body → 400, arsip/buka arsip idempoten, filter `status`/`kind`, 409 beda kapitalisasi, validasi, paginasi).
+
+## 9. Selisih dokumentasi API (Scalar `/api/iqro`) vs kontrak §2 breakdown (S1-BE-9)
+Dokumen OpenAPI dihasilkan dari kode (`SwaggerModule.createDocument`) dan dibandingkan dengan kontrak §2 Sprint 1. **Semua 12 baris endpoint (15 operasi) ada dan perilakunya sesuai kontrak** (diuji e2e). Selisih di bawah hanya di **dokumentasi** Scalar, bukan perilaku runtime, kecuali dicatat lain. Kolom "Status": `diperbaiki` = sudah dibereskan di S1-BE-9; `terbuka` = file milik subtask lain/`src/common`, dilaporkan ke tech lead.
+
+| # | Selisih | Dampak | Status |
+| --- | --- | --- | --- |
+| 1 | `DELETE /me` belum ada di Scalar (baris #7 kontrak) | FE tidak punya acuan body/kode error | **diperbaiki**: terdokumentasi (`DeleteAccountDto`, 204/400/401 `reauthFailed`/429) |
+| 2 | `GET /categories` mewarisi `search`, `withDeleted`, `onlyDeleted` dari `QueryParameterDto` (`FilteringCategoriesDto extends QueryParameterDto`), sedangkan `GET /accounts` memakai `OmitType`. Parameter itu tampil di Scalar dan **diterima** lalu diabaikan `UserScopedService` | **Bug nyata:** parameter hantu; `withDeleted=true`/`search` tidak berfungsi tetapi tidak ditolak. Kontrak §2.3 #11 hanya `status`, `kind`, page/limit/isPaginate/orderBy | terbuka. Usul: `OmitType(QueryParameterDto, ['search','withDeleted','onlyDeleted'])` seperti accounts (`src/modules/categories/dto/filtering-categories.dto.ts`) |
+| 3 | `orderBy` tanpa whitelist di skema: pola regex umum dan contoh `id:DESC,createdAt:ASC` (`id` tidak ada di whitelist `createdAt`/`name` → 400 `isIn`) | FE yang menyalin contoh mendapat 400 | terbuka (`src/common/dto/query-parameter.dto.ts`): contoh `createdAt:DESC`, deskripsi whitelist per rute |
+| 4 | `POST /auth/register` dan `POST /auth/login` tidak mendokumentasikan 400 (validasi); register juga tidak mendokumentasikan 409 `emailTaken`/`usernameTaken` (kontrak §2.3 #1–#2) | FE tidak melihat kode error di Scalar | terbuka (`auth.controller.ts`): tambah `ApiBadRequestResponse`, `ApiConflictResponse` |
+| 5 | Respons generik berlebihan pada rute accounts/categories (403, 415, 500, 429 dari `basicError()`; detail menambah 404/409, mis. `GET /categories/:id` mendokumentasikan 409) | Kebisingan; kode contoh (`throttled`, `required`, `duplicateError`) tidak cocok kode asli (`tooManyRequests`, `conflictError`) | `me`: **diperbaiki** (dokumentasi spesifik per rute). accounts/categories: terbuka (`src/common/swagger`) |
+| 6 | Skema envelope dan `meta` tidak bertipe: `{ data }` memakai `allOf: [{}, …]` kosong dan `meta` hanya `example` | Generator tipe/klien tidak mendapat tipe `meta`/error; `{page,totalPage,totalData}` hanya contoh | terbuka (`src/common/swagger`): beri `@ApiProperty` pada kelas respons dasar |
+| 7 | Format hilang: `email` tanpa `format: email`, `timezone` tanpa pola, `format: uuid`/`date-time` tidak konsisten | Dokumentasi kurang tepat; tidak memengaruhi validasi | `me`: `ResponseUserDto` sudah ber-`format`. DTO auth/accounts/categories: terbuka |
+| 8 | Kode error contoh di Scalar (`required`, `duplicateError`, `expiredCredential`/`invalidCredential`, `throttled`, `permissionDenied`) bukan kode katalog §2.5 | FE bisa memetakan kode yang tidak pernah dikirim | terbuka (`src/common/swagger/swagger-example.response.ts`) |
+| 9 | Temuan baru: `POST /accounts` dan `POST /categories` dengan access token akun yang sudah dihapus → **500** (bukan 401) | Perilaku runtime; rinci di §5.9 | terbuka (keputusan tech lead) |
+| 10 | Temuan baru: request tanpa body ke endpoint ber-DTO → 500 | Perilaku runtime | **diperbaiki** (`BaseValidationPipe`, tabel §3) |
+
+Cara memeriksa ulang: bangun dokumen dengan `SwaggerModule.createDocument(app, new DocumentBuilder().addBearerAuth().build())` (lihat `main.ts`), atau buka `/api/iqro` pada `pnpm start:dev`.

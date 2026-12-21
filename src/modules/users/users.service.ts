@@ -3,8 +3,10 @@ import { BaseService } from 'src/common/bases/base.service';
 import { ConflictException } from 'src/common/bases/exceptions/templates/conflict.exception';
 import { UnauthorizedException } from 'src/common/bases/exceptions/templates/unauthorized.exception';
 import { QueryFailedError } from 'typeorm';
+import { PasswordService } from '../auth/password/password.service';
 import { UpdateUserDto } from './dto/update-user.dto';
 import { User, USERS_USERNAME_UNIQUE } from './entities/user.entity';
+import { reauthFailed } from './users.exceptions';
 import { UsersRepository } from './users.repository';
 
 type ProfileChanges = Partial<Pick<User, keyof UpdateUserDto>>;
@@ -33,7 +35,10 @@ function isUsernameTaken(error: unknown): boolean {
  */
 @Injectable()
 export class UsersService extends BaseService<User, never, UpdateUserDto> {
-  constructor(private readonly usersRepository: UsersRepository) {
+  constructor(
+    private readonly usersRepository: UsersRepository,
+    private readonly passwords: PasswordService,
+  ) {
     super(usersRepository);
   }
 
@@ -87,5 +92,22 @@ export class UsersService extends BaseService<User, never, UpdateUserDto> {
 
     // Baca ulang: `updatedAt` dari DB; user terhapus di antara kedua query → 401.
     return this.findProfileOrFail(userId);
+  }
+
+  /**
+   * Hapus akun permanen (D-20, D-25): sandi diverifikasi (argon2) lalu baris `users` di-hard-delete.
+   * Semua tabel milik pengguna (`UserOwnedEntity`) ikut terhapus oleh FK `ON DELETE CASCADE`.
+   * Satu `DELETE` adalah satu statement atomik di Postgres: baris `users` dan seluruh baris
+   * cascade-nya hilang bersama atau tidak sama sekali, jadi tidak perlu transaksi eksplisit.
+   * `Repository.delete` menerbitkan `DELETE` sungguhan (bukan soft delete `deletedAt`).
+   * Sandi salah → 401 `reauthFailed`, tidak ada yang dihapus. Dua permintaan serentak yang
+   * sama-sama lolos verifikasi: yang kedua menghapus 0 baris dan tetap sukses (tujuannya tercapai).
+   */
+  async deleteAccount(userId: string, password: string): Promise<void> {
+    const user = await this.findProfileOrFail(userId);
+    if (!(await this.passwords.verify(user.passwordHash, password))) {
+      throw reauthFailed();
+    }
+    await this.usersRepository.delete({ id: userId });
   }
 }

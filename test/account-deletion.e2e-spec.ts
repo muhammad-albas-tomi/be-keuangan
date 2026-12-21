@@ -1,0 +1,443 @@
+import { ConfigService } from '@nestjs/config';
+import { NestExpressApplication } from '@nestjs/platform-express';
+import { ThrottlerStorage, ThrottlerStorageService } from '@nestjs/throttler';
+import { randomUUID } from 'node:crypto';
+import { AccountsModule } from 'src/modules/accounts/accounts.module';
+import { AuthModule } from 'src/modules/auth/auth.module';
+import { CategoriesModule } from 'src/modules/categories/categories.module';
+import { DEFAULT_CATEGORIES } from 'src/modules/categories/categories.service';
+import { User } from 'src/modules/users/entities/user.entity';
+import { UsersModule } from 'src/modules/users/users.module';
+import { EnvironmentVariables } from 'src/config/env.validation';
+import request from 'supertest';
+import { App } from 'supertest/types';
+import { DataSource } from 'typeorm';
+import { createTestApp } from './utils/app';
+import { signAccessToken } from './utils/auth';
+
+interface ErrorBody {
+  type: string;
+  errors: { code: string; detail: string; attr: string | null }[];
+}
+
+interface SessionBody {
+  data: { accessToken: string; user: { id: string; email: string } };
+}
+
+interface Rows {
+  users: number;
+  refreshTokens: number;
+  accounts: number;
+  categories: number;
+}
+
+interface Actor {
+  id: string;
+  email: string;
+  username: string;
+  password: string;
+  accessToken: string;
+}
+
+const ALLOWED_ORIGIN = 'http://localhost:3000';
+const ANY_STRING: unknown = expect.any(String);
+
+describe('Hapus akun DELETE /me (e2e)', () => {
+  let app: NestExpressApplication;
+  let http: App;
+  let ds: DataSource;
+  let throttleLimit: number;
+
+  beforeAll(async () => {
+    app = await createTestApp({
+      imports: [AuthModule, UsersModule, CategoriesModule, AccountsModule],
+    });
+    http = app.getHttpServer();
+    ds = app.get(DataSource);
+    throttleLimit = app
+      .get<ConfigService<EnvironmentVariables, true>>(ConfigService)
+      .get('THROTTLE_AUTH_LIMIT', { infer: true });
+  });
+
+  // Semua request supertest berasal dari satu IP: kosongkan hitungan throttle per tes.
+  beforeEach(() => {
+    app.get<ThrottlerStorageService>(ThrottlerStorage).onApplicationShutdown();
+  });
+
+  afterAll(async () => {
+    await app.close();
+  });
+
+  const bearer = (token: string) => `Bearer ${token}`;
+
+  /** Pengguna nyata lewat register (user + 11 kategori bawaan + sesi refresh), plus satu akun. */
+  async function signUp(label: string): Promise<Actor> {
+    const suffix = randomUUID().replace(/-/g, '').slice(0, 10);
+    const password = `sandi-${label}-${suffix}`;
+    const email = `${label}_${suffix}@example.test`;
+    const username = `${label}_${suffix}`;
+    const res = await request(http)
+      .post('/api/v1/auth/register')
+      .send({ email, username, password, name: label });
+    expect(res.status).toBe(201);
+    const { data } = res.body as SessionBody;
+
+    const account = await request(http)
+      .post('/api/v1/accounts')
+      .set('Authorization', bearer(data.accessToken))
+      .send({
+        name: 'Dompet',
+        type: 'cash',
+        icon: 'wallet',
+        openingBalance: 50,
+      });
+    expect(account.status).toBe(201);
+
+    return {
+      id: data.user.id,
+      email,
+      username,
+      password,
+      accessToken: data.accessToken,
+    };
+  }
+
+  /** Sesi tambahan (family refresh token kedua) lewat login. */
+  async function loginAgain(actor: Actor): Promise<string> {
+    const res = await request(http)
+      .post('/api/v1/auth/login')
+      .send({ identifier: actor.username, password: actor.password });
+    expect(res.status).toBe(200);
+    return refreshCookieValue(res);
+  }
+
+  function refreshCookieValue(res: request.Response): string {
+    const headers = (res.headers['set-cookie'] ?? []) as unknown as string[];
+    const header = headers.find((h) => h.startsWith('refresh_token='));
+    if (!header) throw new Error('Set-Cookie refresh_token tidak ada');
+    return header.split('; ')[0].slice('refresh_token='.length);
+  }
+
+  async function rowsOf(userId: string): Promise<Rows> {
+    const count = async (table: string, column: string): Promise<number> => {
+      const [row] = await ds.query<{ n: number }[]>(
+        `SELECT count(*)::int AS n FROM "${table}" WHERE "${column}" = $1`,
+        [userId],
+      );
+      return row.n;
+    };
+    return {
+      users: await count('users', 'id'),
+      refreshTokens: await count('refresh_tokens', 'userId'),
+      accounts: await count('accounts', 'userId'),
+      categories: await count('categories', 'userId'),
+    };
+  }
+
+  const deleteMe = (token: string | null, body: object = {}) => {
+    const req = request(http).delete('/api/v1/me');
+    if (token) req.set('Authorization', bearer(token));
+    return req.send(body);
+  };
+
+  const expectClientError = (
+    res: request.Response,
+    status: number,
+    code: string,
+  ) => {
+    expect(res.status).toBe(status);
+    expect(res.body).toMatchObject({ type: 'clientError' });
+    expect((res.body as ErrorBody).errors).toEqual([
+      { code, detail: ANY_STRING, attr: null },
+    ]);
+  };
+
+  describe('sandi benar', () => {
+    it('204, menghapus seluruh baris milik pengguna, dan data pengguna lain utuh', async () => {
+      const victim = await signUp('korban');
+      const bystander = await signUp('saksi');
+      await loginAgain(victim);
+      const bystanderBefore = await rowsOf(bystander.id);
+      const bystanderUser = await ds
+        .getRepository(User)
+        .findOneByOrFail({ id: bystander.id });
+      expect(await rowsOf(victim.id)).toEqual({
+        users: 1,
+        refreshTokens: 2,
+        accounts: 1,
+        categories: DEFAULT_CATEGORIES.length,
+      });
+
+      const res = await deleteMe(victim.accessToken, {
+        password: victim.password,
+      });
+
+      expect(res.status).toBe(204);
+      expect(res.text).toBe('');
+      expect(await rowsOf(victim.id)).toEqual({
+        users: 0,
+        refreshTokens: 0,
+        accounts: 0,
+        categories: 0,
+      });
+      expect(await rowsOf(bystander.id)).toEqual(bystanderBefore);
+      expect(bystanderBefore).toEqual({
+        users: 1,
+        refreshTokens: 1,
+        accounts: 1,
+        categories: DEFAULT_CATEGORIES.length,
+      });
+      await expect(
+        ds.getRepository(User).findOneByOrFail({ id: bystander.id }),
+      ).resolves.toEqual(bystanderUser);
+    });
+
+    it('baris users benar-benar hilang (hard delete, bukan deletedAt)', async () => {
+      const victim = await signUp('korban');
+
+      await deleteMe(victim.accessToken, { password: victim.password });
+
+      const rows = await ds
+        .getRepository(User)
+        .find({ where: { id: victim.id }, withDeleted: true });
+      expect(rows).toEqual([]);
+    });
+
+    it('cookie refresh dihapus (atribut sama, Max-Age=0)', async () => {
+      const victim = await signUp('korban');
+
+      const res = await deleteMe(victim.accessToken, {
+        password: victim.password,
+      });
+
+      const headers = (res.headers['set-cookie'] ?? []) as unknown as string[];
+      const header = headers.find((h) => h.startsWith('refresh_token='));
+      expect(header).toBeDefined();
+      const [pair, ...attributes] = (header ?? '').split('; ');
+      expect(pair).toBe('refresh_token=');
+      expect(attributes).toEqual(
+        expect.arrayContaining([
+          'Path=/api/v1/auth',
+          'HttpOnly',
+          'Secure',
+          'SameSite=Strict',
+          'Max-Age=0',
+        ]),
+      );
+    });
+
+    it('sesi lama tidak lagi berguna: access token → 401 tokenInvalid, refresh → 401, login → 401', async () => {
+      const victim = await signUp('korban');
+      const cookie = await loginAgain(victim);
+
+      await deleteMe(victim.accessToken, { password: victim.password });
+
+      expectClientError(
+        await request(http)
+          .get('/api/v1/me')
+          .set('Authorization', bearer(victim.accessToken)),
+        401,
+        'tokenInvalid',
+      );
+      // Mengulang DELETE dengan token yang sama: akun sudah tidak ada.
+      expectClientError(
+        await deleteMe(victim.accessToken, { password: victim.password }),
+        401,
+        'tokenInvalid',
+      );
+      expectClientError(
+        await request(http)
+          .post('/api/v1/auth/refresh')
+          .set('Origin', ALLOWED_ORIGIN)
+          .set('Cookie', `refresh_token=${cookie}`),
+        401,
+        'refreshTokenInvalid',
+      );
+      expectClientError(
+        await request(http)
+          .post('/api/v1/auth/login')
+          .send({ identifier: victim.email, password: victim.password }),
+        401,
+        'invalidCredentials',
+      );
+    });
+
+    it('email dan username langsung bebas dipakai lagi (tidak ada sisa soft delete)', async () => {
+      const victim = await signUp('korban');
+
+      await deleteMe(victim.accessToken, { password: victim.password });
+
+      const res = await request(http).post('/api/v1/auth/register').send({
+        email: victim.email,
+        username: victim.username,
+        password: 'sandi-baru-sekali',
+        name: 'Baru',
+      });
+      expect(res.status).toBe(201);
+      expect((res.body as SessionBody).data.user.id).not.toBe(victim.id);
+    });
+
+    it('menghapus pengguna dari token, bukan dari sandi pengguna lain', async () => {
+      const victim = await signUp('korban');
+      const other = await signUp('lain');
+
+      const res = await deleteMe(victim.accessToken, {
+        password: other.password,
+      });
+
+      expectClientError(res, 401, 'reauthFailed');
+      expect((await rowsOf(victim.id)).users).toBe(1);
+      expect((await rowsOf(other.id)).users).toBe(1);
+    });
+  });
+
+  describe('sandi salah', () => {
+    it('401 reauthFailed, tidak ada yang terhapus, cookie tidak disentuh', async () => {
+      const victim = await signUp('korban');
+      const before = await rowsOf(victim.id);
+
+      const res = await deleteMe(victim.accessToken, {
+        password: 'salah-total',
+      });
+
+      expectClientError(res, 401, 'reauthFailed');
+      expect(res.headers['set-cookie']).toBeUndefined();
+      expect(await rowsOf(victim.id)).toEqual(before);
+      // Sesi tetap hidup.
+      const me = await request(http)
+        .get('/api/v1/me')
+        .set('Authorization', bearer(victim.accessToken));
+      expect(me.status).toBe(200);
+    });
+
+    it('sandi dibandingkan apa adanya (tanpa trim, peka kapitalisasi)', async () => {
+      const victim = await signUp('korban');
+
+      for (const password of [
+        ` ${victim.password}`,
+        `${victim.password} `,
+        victim.password.toUpperCase(),
+      ]) {
+        expectClientError(
+          await deleteMe(victim.accessToken, { password }),
+          401,
+          'reauthFailed',
+        );
+      }
+      expect((await rowsOf(victim.id)).users).toBe(1);
+    });
+  });
+
+  describe('autentikasi', () => {
+    it('tanpa token → 401 notAuthenticated, tidak ada yang terhapus', async () => {
+      const victim = await signUp('korban');
+      const before = await rowsOf(victim.id);
+
+      const res = await deleteMe(null, { password: victim.password });
+
+      expectClientError(res, 401, 'notAuthenticated');
+      expect(await rowsOf(victim.id)).toEqual(before);
+    });
+
+    it('token valid untuk pengguna yang tidak ada → 401 tokenInvalid', async () => {
+      const ghost = { id: randomUUID(), email: 'ghost@example.test' };
+
+      const res = await deleteMe(signAccessToken(ghost), { password: 'x' });
+
+      expectClientError(res, 401, 'tokenInvalid');
+    });
+  });
+
+  describe('validasi body → 400, tidak ada yang terhapus', () => {
+    it.each<[string, object, { code: string; attr: string }]>([
+      [
+        'password kosong',
+        { password: '' },
+        { code: 'isNotEmpty', attr: 'password' },
+      ],
+      [
+        'password bukan string',
+        { password: 12345678 },
+        { code: 'isString', attr: 'password' },
+      ],
+      [
+        'password lebih dari 128 karakter',
+        { password: 'a'.repeat(129) },
+        { code: 'maxLength', attr: 'password' },
+      ],
+      [
+        'properti di luar DTO',
+        { password: 'x', userId: randomUUID() },
+        { code: 'whitelistValidation', attr: 'userId' },
+      ],
+    ])('%s', async (_label, body, expected) => {
+      const victim = await signUp('korban');
+      const before = await rowsOf(victim.id);
+
+      const res = await deleteMe(victim.accessToken, body);
+
+      expect(res.status).toBe(400);
+      expect(res.body).toEqual({
+        type: 'validationError',
+        errors: [{ ...expected, detail: ANY_STRING }],
+        timestamp: ANY_STRING,
+      });
+      expect(await rowsOf(victim.id)).toEqual(before);
+    });
+
+    it.each([
+      ['tanpa body', undefined],
+      ['body kosong', {}],
+    ])('%s → 400 pada field password', async (_label, body) => {
+      const victim = await signUp('korban');
+
+      const req = request(http)
+        .delete('/api/v1/me')
+        .set('Authorization', bearer(victim.accessToken));
+      const res = await (body ? req.send(body) : req);
+
+      expect(res.status).toBe(400);
+      expect(res.body).toMatchObject({
+        type: 'validationError',
+        errors: [{ attr: 'password' }],
+      });
+      expect((await rowsOf(victim.id)).users).toBe(1);
+    });
+  });
+
+  describe('throttle', () => {
+    it('lebih dari THROTTLE_AUTH_LIMIT percobaan → 429 walau sandi benar, akun utuh', async () => {
+      const victim = await signUp('korban');
+
+      for (let i = 0; i < throttleLimit; i++) {
+        expectClientError(
+          await deleteMe(victim.accessToken, { password: 'tebakan' }),
+          401,
+          'reauthFailed',
+        );
+      }
+      const blocked = await deleteMe(victim.accessToken, {
+        password: victim.password,
+      });
+
+      expectClientError(blocked, 429, 'tooManyRequests');
+      expect(Number(blocked.headers['retry-after'])).toBeGreaterThan(0);
+      expect(await rowsOf(victim.id)).toMatchObject({ users: 1 });
+    });
+
+    it('hitungan DELETE /me terpisah dari login dan register', async () => {
+      const victim = await signUp('korban');
+      for (let i = 0; i < throttleLimit; i++) {
+        await request(http)
+          .post('/api/v1/auth/login')
+          .send({ identifier: 'tidak_ada', password: 'x' });
+      }
+
+      const res = await deleteMe(victim.accessToken, {
+        password: victim.password,
+      });
+
+      expect(res.status).toBe(204);
+    });
+  });
+});
