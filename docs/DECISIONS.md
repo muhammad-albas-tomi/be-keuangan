@@ -93,7 +93,7 @@ Constraint:
 
 ### D-12 — Tabel tambahan (BERLAKU)
 - `refresh_tokens(id, user_id, token_hash, family_id, expires_at, revoked_at, user_agent, created_at)`: rotasi refresh token dengan deteksi pemakaian ulang.
-- `webauthn_credentials(id, user_id, credential_id, public_key, counter, transports, created_at)`.
+- ~~`webauthn_credentials(...)`~~ — dihapus oleh D-25 (passkey WebAuthn di luar MVP).
 - Unik `budgets(user_id, period_start)` dan `goals`: maksimal 3 aktif + tepat satu `is_primary` bila ada target aktif (divalidasi di service).
 
 ### D-13 — Nominal BIGINT (BERLAKU)
@@ -113,8 +113,8 @@ Prefix rute: `/api/v1`. Dokumentasi API (Scalar): `/api/iqro`.
 - Service memakai `UserScopedService`: setiap baca/tulis/hapus wajib menerima `userId` dan memfilter dengannya.
 - Resource milik pengguna lain dibalas **404**, bukan 403.
 
-### D-16 — Endpoint tambahan (BERLAKU)
-`POST /auth/logout`, `POST /auth/google`, `POST /auth/webauthn/{register,login}/{options,verify}`, `DELETE /accounts/:id` (409 jika sudah ada transaksi, sesuai F04), `GET /sync/transactions?cursor=` (D-17).
+### D-16 — Endpoint tambahan (BERLAKU, direvisi D-25)
+`POST /auth/logout`, `DELETE /accounts/:id` (409 jika sudah ada transaksi, sesuai F04), `GET /sync/transactions?cursor=` (D-17). Endpoint Google Sign-In dan WebAuthn dihapus oleh D-25.
 
 ### D-17 — Protokol sinkronisasi (USULAN, implementasi Sprint 2)
 **Kekurangan PRD:** hanya mengatur duplikat, belum mengatur konflik edit/hapus antar perangkat. Last-write-wins berbasis jam klien rentan selisih jam.
@@ -136,13 +136,13 @@ Boilerplate `frontend-boilerplate-tsr` menyimpan access/refresh token di cookie 
 - FE dan API wajib **same-site** (mis. `app.domain` + `api.domain`), dan CORS memakai allowlist + credentials.
 - Saat offline, aplikasi tetap terbuka memakai data IndexedDB dan kunci PIN. Sinkron menunggu refresh berhasil.
 
-### D-19 — Kunci aplikasi (BERLAKU)
+### D-19 — Kunci aplikasi (BERLAKU, direvisi D-25)
 - PIN 6 digit diverifikasi lokal: hash PBKDF2 (WebCrypto, ≥ 210k iterasi) + salt di IndexedDB. Setelah 5 kali salah, wajib login ulang online.
-- Passkey WebAuthn diverifikasi server (D-16), dengan PIN sebagai cadangan.
+- Kunci aplikasi hanya memakai PIN (passkey dihapus dari MVP oleh D-25).
 - Kunci aktif setelah 60 detik tidak aktif atau saat aplikasi kembali dari background.
 
-### D-20 — Hapus akun (BERLAKU)
-`DELETE /me` wajib mengonfirmasi ulang password (atau token Google baru), lalu **hard delete** semua baris milik pengguna dalam satu transaksi DB. Soft delete bawaan LazyNest tidak dipakai untuk jalur ini (UU PDP).
+### D-20 — Hapus akun (BERLAKU, direvisi D-25)
+`DELETE /me` wajib mengonfirmasi ulang password, lalu **hard delete** semua baris milik pengguna dalam satu transaksi DB. Soft delete bawaan LazyNest tidak dipakai untuk jalur ini (UU PDP).
 
 ### D-21 — Enkripsi saat disimpan (USULAN)
 MVP mengandalkan enkripsi disk/volume di infrastruktur plus TLS. Enkripsi per kolom tidak dipakai di MVP karena menyulitkan agregasi. Perlu konfirmasi Tomi terkait UU PDP.
@@ -166,11 +166,20 @@ Dibuat saat registrasi:
 ### D-24 — Di luar MVP (BERLAKU)
 Pemasukan freelance, jatah akhir pekan berbeda, dan kanal notifikasi selain Web Push.
 
+### D-25 — Revisi autentikasi Gate A Sprint 1 (BERLAKU, 2026-12-21)
+Merevisi D-16, D-19, dan D-20:
+- **Google Sign-In dihapus dari MVP.** `POST /auth/google` dihapus. Masuk hanya dengan email **atau** username + password. T-1 ditutup.
+- **Passkey WebAuthn dihapus dari MVP.** `POST /auth/webauthn/{register,login}/{options,verify}` dan tabel `webauthn_credentials` dihapus. Kunci aplikasi cukup PIN (aturan PIN D-19 tetap).
+- **Username wajib.** Diisi saat register, 3–30 karakter `[a-z0-9_.]`, unik case-insensitive (disimpan lowercase, indeks unik). Ikut di respons `/me` dan bisa diubah lewat `PATCH /me` (409 bila bentrok).
+- **Login:** body `{ identifier, password }`; `identifier` berisi `@` → email, selain itu → username.
+- **Register:** `{ email, username, password, ... }`; 409 dibedakan: `emailTaken` vs `usernameTaken`.
+- Konfirmasi hapus akun (D-20) cukup password. Token tetap mengikuti D-18.
+
 ## G. Masih terbuka (butuh input)
 
 | ID | Butuh | Dampak jika belum ada |
 | --- | --- | --- |
-| T-1 | Google OAuth Client ID | Tombol Google disembunyikan (fitur aktif bila env terisi) |
+| ~~T-1~~ | ~~Google OAuth Client ID~~ | Ditutup: Google Sign-In dihapus dari MVP (D-25) |
 | T-2 | Domain produksi FE + API yang same-site | Cookie refresh HttpOnly tidak terkirim lintas site |
 | T-3 | Kebijakan privasi & penanggung jawab UU PDP | Rilis publik tertahan |
 | T-4 | Desain Figma | UI mengikuti boilerplate + prinsip UX PRD §8. `breakdown-task` menandai ⚠ |
