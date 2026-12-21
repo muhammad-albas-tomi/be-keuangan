@@ -420,6 +420,216 @@
       "fn": "dailySnapshot",
       "input": { "limit": 100000, "spentToday": 0, "status": "blue" },
       "expectedError": "RangeError"
+    },
+    {
+      "id": "periodAfter-hari1-bulan-normal",
+      "description": "Hari mulai tetap 1: periode Jan 2027 berakhir 31 Jan → berikutnya 1–28 Feb 2027 (28 hari)",
+      "fn": "periodAfter",
+      "input": { "previousEnd": "2027-01-31", "periodStartDay": 1 },
+      "expected": { "start": "2027-02-01", "end": "2027-02-28", "totalDays": 28 }
+    },
+    {
+      "id": "periodAfter-ganti-1-ke-25",
+      "description": "Ganti 1 → 25: periode lama berakhir 31 Jan; transisi 1–24 Feb = 24 hari (periode alami baru mulai 25 Feb)",
+      "fn": "periodAfter",
+      "input": { "previousEnd": "2027-01-31", "periodStartDay": 25 },
+      "expected": { "start": "2027-02-01", "end": "2027-02-24", "totalDays": 24 }
+    },
+    {
+      "id": "periodAfter-ganti-25-ke-1",
+      "description": "Ganti 25 → 1: periode lama berakhir 24 Feb; transisi 25–28 Feb = 4 hari (periode alami baru mulai 1 Mar)",
+      "fn": "periodAfter",
+      "input": { "previousEnd": "2027-02-24", "periodStartDay": 1 },
+      "expected": { "start": "2027-02-25", "end": "2027-02-28", "totalDays": 4 }
+    },
+    {
+      "id": "periodAfter-tgl25-tetap",
+      "description": "Hari mulai tetap 25: periode lama berakhir 24 Feb → 25 Feb–24 Mar = 4 + 24 = 28 hari",
+      "fn": "periodAfter",
+      "input": { "previousEnd": "2027-02-24", "periodStartDay": 25 },
+      "expected": { "start": "2027-02-25", "end": "2027-03-24", "totalDays": 28 }
+    },
+    {
+      "id": "periodAfter-ganti-ke-31-bulan-pendek-feb",
+      "description": "Ganti 1 → 31: periode lama berakhir 28 Feb; 1 Mar masih periode yang mulai 28 Feb (31 Feb di-clamp), berakhir 30 Mar (periode berikut mulai 31 Mar) → 1–30 Mar = 30 hari",
+      "fn": "periodAfter",
+      "input": { "previousEnd": "2027-02-28", "periodStartDay": 31 },
+      "expected": { "start": "2027-03-01", "end": "2027-03-30", "totalDays": 30 }
+    },
+    {
+      "id": "periodAfter-ganti-ke-31-bulan-pendek-apr",
+      "description": "Ganti 25 → 31: periode lama berakhir 24 Apr; periode alami April mulai 31 Mar dan berakhir 29 Apr (30 Apr di-clamp mulai periode berikut) → 25–29 Apr = 5 hari",
+      "fn": "periodAfter",
+      "input": { "previousEnd": "2027-04-24", "periodStartDay": 31 },
+      "expected": { "start": "2027-04-25", "end": "2027-04-29", "totalDays": 5 }
+    },
+    {
+      "id": "periodAfter-tgl31-berantai-clamp",
+      "description": "Hari mulai 31: periode lama berakhir 30 Mei; 31 Mei–29 Jun (periode berikut mulai 30 Jun, di-clamp) = 1 + 29 = 30 hari",
+      "fn": "periodAfter",
+      "input": { "previousEnd": "2027-05-30", "periodStartDay": 31 },
+      "expected": { "start": "2027-05-31", "end": "2027-06-29", "totalDays": 30 }
+    },
+    {
+      "id": "periodAfter-ganti-ke-31-dari-bulan-31-hari",
+      "description": "Ganti 1 → 31: periode lama berakhir 31 Jan; 1–27 Feb (28 Feb di-clamp mulai periode berikut) = 27 hari",
+      "fn": "periodAfter",
+      "input": { "previousEnd": "2027-01-31", "periodStartDay": 31 },
+      "expected": { "start": "2027-02-01", "end": "2027-02-27", "totalDays": 27 }
+    },
+    {
+      "id": "periodAfter-lintas-tahun-hari1",
+      "description": "Periode Des 2026 berakhir 31 Des → 1–31 Jan 2027 (31 hari)",
+      "fn": "periodAfter",
+      "input": { "previousEnd": "2026-12-31", "periodStartDay": 1 },
+      "expected": { "start": "2027-01-01", "end": "2027-01-31", "totalDays": 31 }
+    },
+    {
+      "id": "periodAfter-lintas-tahun-tgl25-tetap",
+      "description": "Hari mulai 25: periode lama berakhir 24 Des → 25 Des 2026–24 Jan 2027 = 7 + 24 = 31 hari",
+      "fn": "periodAfter",
+      "input": { "previousEnd": "2026-12-24", "periodStartDay": 25 },
+      "expected": { "start": "2026-12-25", "end": "2027-01-24", "totalDays": 31 }
+    },
+    {
+      "id": "periodAfter-lintas-tahun-ganti-1-ke-25",
+      "description": "Ganti 1 → 25: periode lama berakhir 31 Des; transisi 1–24 Jan 2027 = 24 hari",
+      "fn": "periodAfter",
+      "input": { "previousEnd": "2026-12-31", "periodStartDay": 25 },
+      "expected": { "start": "2027-01-01", "end": "2027-01-24", "totalDays": 24 }
+    },
+    {
+      "id": "periodAfter-feb-kabisat-penuh",
+      "description": "Periode Jan 2028 berakhir 31 Jan → 1–29 Feb 2028 (kabisat, 29 hari)",
+      "fn": "periodAfter",
+      "input": { "previousEnd": "2028-01-31", "periodStartDay": 1 },
+      "expected": { "start": "2028-02-01", "end": "2028-02-29", "totalDays": 29 }
+    },
+    {
+      "id": "periodAfter-mulai-29-feb-kabisat",
+      "description": "Periode lama berakhir 28 Feb 2028 → start 29 Feb (hari kabisat); periode alami berakhir 29 Feb → 1 hari",
+      "fn": "periodAfter",
+      "input": { "previousEnd": "2028-02-28", "periodStartDay": 1 },
+      "expected": { "start": "2028-02-29", "end": "2028-02-29", "totalDays": 1 }
+    },
+    {
+      "id": "periodAfter-setelah-29-feb-kabisat",
+      "description": "Periode lama berakhir 29 Feb 2028 → start 1 Mar 2028 (bukan 29 Feb lagi); 1–31 Mar = 31 hari",
+      "fn": "periodAfter",
+      "input": { "previousEnd": "2028-02-29", "periodStartDay": 1 },
+      "expected": { "start": "2028-03-01", "end": "2028-03-31", "totalDays": 31 }
+    },
+    {
+      "id": "periodAfter-tgl30-feb-kabisat-clamp",
+      "description": "Hari mulai 30: periode lama berakhir 29 Jan 2028; 30 Jan–28 Feb (periode berikut mulai 29 Feb, di-clamp) = 2 + 28 = 30 hari",
+      "fn": "periodAfter",
+      "input": { "previousEnd": "2028-01-29", "periodStartDay": 30 },
+      "expected": { "start": "2028-01-30", "end": "2028-02-28", "totalDays": 30 }
+    },
+    {
+      "id": "periodAfter-tanggal-tidak-valid",
+      "description": "30 Feb bukan tanggal valid",
+      "fn": "periodAfter",
+      "input": { "previousEnd": "2027-02-30", "periodStartDay": 1 },
+      "expectedError": "RangeError"
+    },
+    {
+      "id": "periodAfter-hari-mulai-nol",
+      "description": "periodStartDay di luar 1–31",
+      "fn": "periodAfter",
+      "input": { "previousEnd": "2027-01-31", "periodStartDay": 0 },
+      "expectedError": "RangeError"
+    },
+    {
+      "id": "periodAfter-hari-mulai-32",
+      "description": "periodStartDay di luar 1–31",
+      "fn": "periodAfter",
+      "input": { "previousEnd": "2027-01-31", "periodStartDay": 32 },
+      "expectedError": "RangeError"
+    },
+    {
+      "id": "periodAfter-melewati-tahun-9999",
+      "description": "Periode berikutnya jatuh di tahun 10000, di luar rentang tanggal YYYY",
+      "fn": "periodAfter",
+      "input": { "previousEnd": "9999-12-31", "periodStartDay": 1 },
+      "expectedError": "RangeError"
+    },
+    {
+      "id": "periodProgress-hari-pertama",
+      "description": "today = start: periode transisi 1–24 Feb 2027 → N = 24 dari 24",
+      "fn": "periodProgress",
+      "input": { "today": "2027-02-01", "start": "2027-02-01", "end": "2027-02-24" },
+      "expected": { "totalDays": 24, "daysLeft": 24 }
+    },
+    {
+      "id": "periodProgress-hari-terakhir",
+      "description": "today = end: N = 1",
+      "fn": "periodProgress",
+      "input": { "today": "2027-02-24", "start": "2027-02-01", "end": "2027-02-24" },
+      "expected": { "totalDays": 24, "daysLeft": 1 }
+    },
+    {
+      "id": "periodProgress-tengah",
+      "description": "10 Feb di periode 1–24 Feb: N = 24 − 10 + 1 = 15",
+      "fn": "periodProgress",
+      "input": { "today": "2027-02-10", "start": "2027-02-01", "end": "2027-02-24" },
+      "expected": { "totalDays": 24, "daysLeft": 15 }
+    },
+    {
+      "id": "periodProgress-lintas-tahun",
+      "description": "25 Des 2026–24 Jan 2027 = 31 hari; 5 Jan → N = 24 − 5 + 1 = 20 (sama dengan periodFor)",
+      "fn": "periodProgress",
+      "input": { "today": "2027-01-05", "start": "2026-12-25", "end": "2027-01-24" },
+      "expected": { "totalDays": 31, "daysLeft": 20 }
+    },
+    {
+      "id": "periodProgress-transisi-pendek",
+      "description": "Transisi 25–29 Apr 2027 = 5 hari; 27 Apr → N = 29 − 27 + 1 = 3",
+      "fn": "periodProgress",
+      "input": { "today": "2027-04-27", "start": "2027-04-25", "end": "2027-04-29" },
+      "expected": { "totalDays": 5, "daysLeft": 3 }
+    },
+    {
+      "id": "periodProgress-feb-kabisat-hari-terakhir",
+      "description": "Feb 2028 (29 hari), today = 29 Feb = end → N = 1",
+      "fn": "periodProgress",
+      "input": { "today": "2028-02-29", "start": "2028-02-01", "end": "2028-02-29" },
+      "expected": { "totalDays": 29, "daysLeft": 1 }
+    },
+    {
+      "id": "periodProgress-periode-satu-hari",
+      "description": "start = end = today (29 Feb 2028): totalDays = 1, N = 1",
+      "fn": "periodProgress",
+      "input": { "today": "2028-02-29", "start": "2028-02-29", "end": "2028-02-29" },
+      "expected": { "totalDays": 1, "daysLeft": 1 }
+    },
+    {
+      "id": "periodProgress-sebelum-start",
+      "description": "today satu hari sebelum start",
+      "fn": "periodProgress",
+      "input": { "today": "2027-01-31", "start": "2027-02-01", "end": "2027-02-24" },
+      "expectedError": "RangeError"
+    },
+    {
+      "id": "periodProgress-setelah-end",
+      "description": "today satu hari setelah end",
+      "fn": "periodProgress",
+      "input": { "today": "2027-02-25", "start": "2027-02-01", "end": "2027-02-24" },
+      "expectedError": "RangeError"
+    },
+    {
+      "id": "periodProgress-start-setelah-end",
+      "description": "start > end tidak valid",
+      "fn": "periodProgress",
+      "input": { "today": "2027-02-10", "start": "2027-02-24", "end": "2027-02-01" },
+      "expectedError": "RangeError"
+    },
+    {
+      "id": "periodProgress-tanggal-tidak-valid",
+      "description": "end bukan tanggal valid",
+      "fn": "periodProgress",
+      "input": { "today": "2027-02-10", "start": "2027-02-01", "end": "2027-02-29" },
+      "expectedError": "RangeError"
     }
   ]
 }

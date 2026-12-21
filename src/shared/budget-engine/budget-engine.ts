@@ -27,6 +27,15 @@ export type Period = {
   daysLeft: number;
 };
 
+/** Periode eksplisit setelah periode lain (K-5): tanpa `daysLeft`. */
+export type PeriodAfter = {
+  start: LocalDate;
+  end: LocalDate;
+  totalDays: number;
+};
+
+export type PeriodProgress = { totalDays: number; daysLeft: number };
+
 export type SavingsNeed = { monthsLeft: number; amount: number };
 
 export type FlexibleFund = {
@@ -211,6 +220,62 @@ export function periodFor(input: {
     totalDays: dayNumber(nextStart) - dayNumber(start),
     daysLeft: dayNumber(nextStart) - dayNumber(today),
   };
+}
+
+/**
+ * Periode yang langsung mengikuti periode yang berakhir di `previousEnd`
+ * (K-5). `start` = `previousEnd` + 1 hari; `end` = akhir periode alami yang
+ * memuat `start` menurut `periodStartDay`. Bila `periodStartDay` baru berbeda
+ * dari yang dipakai periode sebelumnya, hasilnya adalah periode transisi
+ * (1–31 hari) yang berakhir tepat di batas periode alami berikutnya.
+ */
+export function periodAfter(input: {
+  previousEnd: LocalDate;
+  periodStartDay: number;
+}): PeriodAfter {
+  const previousEnd = parseDate('previousEnd', input.previousEnd);
+  const startDay = int('periodStartDay', input.periodStartDay, 1, 31);
+  const start: Ymd =
+    previousEnd.d < daysInMonth(previousEnd.y, previousEnd.m)
+      ? { ...previousEnd, d: previousEnd.d + 1 }
+      : {
+          ...fromMonthIndex(monthIndex(previousEnd.y, previousEnd.m) + 1),
+          d: 1,
+        };
+  if (start.y > 9999) {
+    throw new RangeError(
+      'previousEnd terlalu jauh: periode berikutnya melewati tahun 9999',
+    );
+  }
+  const startText = formatDate(start);
+  const { end } = periodFor({ today: startText, periodStartDay: startDay });
+  return {
+    start: startText,
+    end,
+    totalDays: dayNumber(parseDate('end', end)) - dayNumber(start) + 1,
+  };
+}
+
+/**
+ * Panjang periode eksplisit `[start, end]` dan N (`daysLeft`: hari ini sampai
+ * `end`, inklusif) untuk periode apa pun, termasuk periode transisi (K-5).
+ * `today` di luar `[start, end]` atau `start` > `end` → `RangeError`.
+ */
+export function periodProgress(input: {
+  today: LocalDate;
+  start: LocalDate;
+  end: LocalDate;
+}): PeriodProgress {
+  const today = dayNumber(parseDate('today', input.today));
+  const start = dayNumber(parseDate('start', input.start));
+  const end = dayNumber(parseDate('end', input.end));
+  if (start > end) {
+    throw new RangeError('start tidak boleh setelah end');
+  }
+  if (today < start || today > end) {
+    throw new RangeError('today harus berada dalam [start, end]');
+  }
+  return { totalDays: end - start + 1, daysLeft: end - today + 1 };
 }
 
 /**

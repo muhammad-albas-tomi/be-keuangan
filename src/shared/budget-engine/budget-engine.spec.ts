@@ -5,7 +5,9 @@ import {
   dailyLimit,
   dailySnapshot,
   flexibleFund,
+  periodAfter,
   periodFor,
+  periodProgress,
   savingsNeed,
   toLocalDate,
 } from './budget-engine';
@@ -24,6 +26,8 @@ const ENGINE_FILES = ['budget-engine.ts', 'fixtures.json'];
 const engine: Record<string, (input: never) => unknown> = {
   toLocalDate,
   periodFor,
+  periodAfter,
+  periodProgress,
   savingsNeed,
   flexibleFund,
   dailyLimit,
@@ -73,6 +77,77 @@ describe('budget-engine fixtures (D-07)', () => {
     }
     expect(error).toBeInstanceOf(Error);
     expect((error as Error).name).toBe(c.expectedError);
+  });
+
+  describe('konsistensi periode eksplisit (K-5)', () => {
+    const DAY_MS = 86_400_000;
+    const first = Date.UTC(2027, 0, 1) / DAY_MS;
+    const last = Date.UTC(2028, 11, 31) / DAY_MS;
+    const iso = (day: number): string =>
+      new Date(day * DAY_MS).toISOString().slice(0, 10);
+    const dayOf = (date: string): number => Date.parse(date) / DAY_MS;
+
+    it('periodProgress = totalDays/daysLeft periodFor untuk setiap hari dan hari mulai', () => {
+      const mismatches: unknown[] = [];
+      for (let periodStartDay = 1; periodStartDay <= 31; periodStartDay++) {
+        for (let day = first; day <= last; day++) {
+          const today = iso(day);
+          const p = periodFor({ today, periodStartDay });
+          const progress = periodProgress({
+            today,
+            start: p.start,
+            end: p.end,
+          });
+          if (
+            progress.totalDays !== p.totalDays ||
+            progress.daysLeft !== p.daysLeft
+          ) {
+            mismatches.push({ today, periodStartDay, p, progress });
+          }
+        }
+      }
+      expect(mismatches).toEqual([]);
+    });
+
+    it('periodAfter menyambung tanpa celah dan berakhir di batas periode alami baru', () => {
+      const mismatches: unknown[] = [];
+      for (let oldDay = 1; oldDay <= 31; oldDay++) {
+        for (let newDay = 1; newDay <= 31; newDay++) {
+          for (let day = first; day <= last; day += 5) {
+            const previous = periodFor({
+              today: iso(day),
+              periodStartDay: oldDay,
+            });
+            const previousEnd = dayOf(previous.end);
+            const after = periodAfter({
+              previousEnd: previous.end,
+              periodStartDay: newDay,
+            });
+            const afterStart = dayOf(after.start);
+            const afterEnd = dayOf(after.end);
+            const boundary = periodFor({
+              today: iso(afterEnd + 1),
+              periodStartDay: newDay,
+            });
+            const natural = periodFor({
+              today: after.start,
+              periodStartDay: newDay,
+            });
+            const ok =
+              afterStart === previousEnd + 1 &&
+              after.totalDays === afterEnd - afterStart + 1 &&
+              after.totalDays >= 1 &&
+              after.totalDays <= 31 &&
+              boundary.start === iso(afterEnd + 1) &&
+              natural.end === after.end;
+            if (!ok) {
+              mismatches.push({ oldDay, newDay, previous, after });
+            }
+          }
+        }
+      }
+      expect(mismatches).toEqual([]);
+    });
   });
 
   it('ENGINE_SHA256 cocok dengan budget-engine.ts dan fixtures.json', () => {
