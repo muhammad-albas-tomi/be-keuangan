@@ -108,7 +108,9 @@ export class AccountsService extends UserScopedService<Account> {
           throw new NotFoundException('Account tidak ditemukan', 'id');
         }
 
+        // `withDeleted`: tombstone (soft delete) tetap merujuk akun lewat FK (D-30).
         const referenced = await manager.exists(Transaction, {
+          withDeleted: true,
           where: [
             { userId, accountId: id },
             { userId, toAccountId: id },

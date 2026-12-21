@@ -148,9 +148,10 @@ describe('AccountsService', () => {
       });
     });
 
-    it('cek rujukan memakai accountId ATAU toAccountId milik pengguna', async () => {
+    it('cek rujukan menyertakan tombstone (withDeleted) dan memakai accountId ATAU toAccountId milik pengguna', async () => {
       await run();
       expect(entityManager.exists).toHaveBeenCalledWith(expect.anything(), {
+        withDeleted: true,
         where: [
           { userId: USER_ID, accountId: ACCOUNT_ID },
           { userId: USER_ID, toAccountId: ACCOUNT_ID },
