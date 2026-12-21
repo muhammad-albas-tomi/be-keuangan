@@ -13,9 +13,10 @@ import { BaseExceptionResponse } from './base.response';
 export class BaseValidationPipe implements PipeTransform {
   async transform(
     value: unknown,
-    { metatype }: ArgumentMetadata,
+    { metatype, type }: ArgumentMetadata,
   ): Promise<unknown> {
-    if (!metatype || !this.toValidate(metatype)) {
+    // Parameter dekorator kustom (mis. `@CurrentUser()`) berasal dari server, bukan input klien.
+    if (type === 'custom' || !metatype || !this.toValidate(metatype)) {
       return value;
     }
 
@@ -23,7 +24,11 @@ export class BaseValidationPipe implements PipeTransform {
       string,
       unknown
     >;
-    const errors: ValidationError[] = await validate(object);
+    // Properti yang tidak dideklarasikan di DTO → 400 `whitelistValidation` (cegah mass assignment).
+    const errors: ValidationError[] = await validate(object, {
+      whitelist: true,
+      forbidNonWhitelisted: true,
+    });
 
     if (errors.length > 0) {
       throw new BadRequestException(this.formatErrors(errors));

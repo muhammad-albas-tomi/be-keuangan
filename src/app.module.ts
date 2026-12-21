@@ -1,10 +1,9 @@
 import { Module } from '@nestjs/common';
-import { ConfigModule } from './config/config.module';
-import { APP_FILTER, APP_PIPE } from '@nestjs/core';
 import { TypeOrmModule } from '@nestjs/typeorm';
-import { BaseValidationPipe } from './common/bases/base.validation';
-import { AllExceptionFilter } from './common/bases/exceptions/base.exception';
+import { globalProviders } from './bootstrap/global-providers';
+import { ConfigModule } from './config/config.module';
 import { typeOrmConfig } from './database/database';
+import { AuthCoreModule } from './modules/auth/auth-core.module';
 
 @Module({
   imports: [
@@ -13,11 +12,9 @@ import { typeOrmConfig } from './database/database';
       useFactory: async () => await typeOrmConfig(),
       inject: [],
     }),
+    AuthCoreModule,
   ],
   controllers: [],
-  providers: [
-    { provide: APP_FILTER, useClass: AllExceptionFilter },
-    { provide: APP_PIPE, useClass: BaseValidationPipe },
-  ],
+  providers: globalProviders,
 })
 export class AppModule {}

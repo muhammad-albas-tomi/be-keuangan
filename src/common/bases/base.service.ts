@@ -117,7 +117,7 @@ export abstract class BaseService<
     try {
       const instance: Partial<TEntity> = { ...createDto } as Partial<TEntity>;
 
-      instance.createdBy = user?.username;
+      instance.createdBy = user?.id;
 
       const createdEntity: TEntity = repository.create(instance as TEntity);
       return await repository.save(createdEntity);
@@ -252,7 +252,7 @@ export abstract class BaseService<
     const updatedEntity: TEntity = {
       ...entity,
       ...updateDto,
-      updatedBy: user?.username ?? entity.updatedBy,
+      updatedBy: user?.id ?? entity.updatedBy,
     };
 
     return await repository.save(updatedEntity);
@@ -268,7 +268,7 @@ export abstract class BaseService<
     try {
       const entity = await this.findOneByIdOrFail(id);
 
-      entity.deletedBy = user?.username;
+      entity.deletedBy = user?.id;
 
       await repository.save(entity);
 

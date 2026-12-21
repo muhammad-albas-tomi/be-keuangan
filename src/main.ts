@@ -1,12 +1,15 @@
 import * as Sentry from '@sentry/nestjs';
-import { ValidationPipe, VersioningType } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { NestFactory } from '@nestjs/core';
+import { NestExpressApplication } from '@nestjs/platform-express';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { apiReference } from '@scalar/nestjs-api-reference';
 import { AppModule } from './app.module';
+import { configureApp } from './bootstrap/configure-app';
+import { EnvironmentVariables } from './config/env.validation';
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create<NestExpressApplication>(AppModule);
 
   Sentry.init({
     dsn: process.env.DSN_SENTRY,
@@ -14,20 +17,7 @@ async function bootstrap() {
     environment: process.env.NODE_ENV || 'development',
   });
 
-  app.useGlobalPipes(
-    new ValidationPipe({
-      transform: true,
-    }),
-  );
-  app.enableCors({
-    origin: (process.env.CORS_ORIGINS ?? '').split(',').filter(Boolean),
-    credentials: true,
-  });
-  app.enableVersioning({
-    type: VersioningType.URI,
-    defaultVersion: '1',
-  });
-  app.setGlobalPrefix('api');
+  configureApp(app);
 
   const config = new DocumentBuilder()
     .setTitle('BeKeuangan API')
@@ -46,6 +36,7 @@ async function bootstrap() {
 
   app.use('/api/iqro', OpenApiSpecification);
 
-  await app.listen(process.env.PORT ?? 3001);
+  const env = app.get<ConfigService<EnvironmentVariables, true>>(ConfigService);
+  await app.listen(env.get('PORT', { infer: true }));
 }
 void bootstrap();
