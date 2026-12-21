@@ -200,6 +200,46 @@ describe('Hapus akun DELETE /me (e2e)', () => {
       ).resolves.toEqual(bystanderUser);
     });
 
+    it('dua DELETE /me serentak dengan sandi benar → keduanya 204, semua baris tetap 0', async () => {
+      const victim = await signUp('korban');
+      const bystander = await signUp('saksi');
+      const bystanderBefore = await rowsOf(bystander.id);
+
+      const [first, second] = await Promise.all([
+        deleteMe(victim.accessToken, { password: victim.password }),
+        deleteMe(victim.accessToken, { password: victim.password }),
+      ]);
+
+      expect([first.status, second.status]).toEqual([204, 204]);
+      expect(await rowsOf(victim.id)).toEqual({
+        users: 0,
+        refreshTokens: 0,
+        accounts: 0,
+        categories: 0,
+      });
+      expect(await rowsOf(bystander.id)).toEqual(bystanderBefore);
+    });
+
+    it('dua DELETE /me serentak dengan sandi benar → keduanya 204, semua baris tetap 0', async () => {
+      const victim = await signUp('korban');
+      const bystander = await signUp('saksi');
+      const bystanderBefore = await rowsOf(bystander.id);
+
+      const [first, second] = await Promise.all([
+        deleteMe(victim.accessToken, { password: victim.password }),
+        deleteMe(victim.accessToken, { password: victim.password }),
+      ]);
+
+      expect([first.status, second.status]).toEqual([204, 204]);
+      expect(await rowsOf(victim.id)).toEqual({
+        users: 0,
+        refreshTokens: 0,
+        accounts: 0,
+        categories: 0,
+      });
+      expect(await rowsOf(bystander.id)).toEqual(bystanderBefore);
+    });
+
     it('baris users benar-benar hilang (hard delete, bukan deletedAt)', async () => {
       const victim = await signUp('korban');
 
