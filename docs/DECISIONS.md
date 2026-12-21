@@ -136,7 +136,7 @@ Boilerplate `frontend-boilerplate-tsr` menyimpan access/refresh token di cookie 
 - FE dan API wajib **same-site** (mis. `app.domain` + `api.domain`), dan CORS memakai allowlist + credentials.
 - Saat offline, aplikasi tetap terbuka memakai data IndexedDB dan kunci PIN. Sinkron menunggu refresh berhasil.
 
-### D-19 — Kunci aplikasi (BERLAKU, direvisi D-25)
+### D-19 — Kunci aplikasi (DIGANTIKAN D-26)
 - PIN 6 digit diverifikasi lokal: hash PBKDF2 (WebCrypto, ≥ 210k iterasi) + salt di IndexedDB. Setelah 5 kali salah, wajib login ulang online.
 - Kunci aplikasi hanya memakai PIN (passkey dihapus dari MVP oleh D-25).
 - Kunci aktif setelah 60 detik tidak aktif atau saat aplikasi kembali dari background.
@@ -174,6 +174,12 @@ Merevisi D-16, D-19, dan D-20:
 - **Login:** body `{ identifier, password }`; `identifier` berisi `@` → email, selain itu → username.
 - **Register:** `{ email, username, password, ... }`; 409 dibedakan: `emailTaken` vs `usernameTaken`.
 - Konfirmasi hapus akun (D-20) cukup password. Token tetap mengikuti D-18.
+
+### D-26 — Kunci aplikasi (PIN) dihapus dari MVP (BERLAKU, 2026-12-21)
+Atas keputusan pengguna, mekanisme PIN dan kunci aplikasi dihapus. Meniadakan D-19 dan AC F01-3.
+- Keamanan perangkat mengandalkan kunci layar OS. Sesi tetap mengikuti D-18 (access token di memori, refresh cookie HttpOnly).
+- Tidak ada dampak pada API: PIN memang tidak pernah punya sisi server.
+- Data lokal tetap dibersihkan saat keluar manual dan hapus akun.
 
 ## G. Masih terbuka (butuh input)
 
