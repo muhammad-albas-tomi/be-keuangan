@@ -151,7 +151,7 @@ describe('FilteringAccountDto', () => {
 });
 
 describe('ResponseAccountDto', () => {
-  it('balance = openingBalance (S1) dan kolom internal tidak bocor', () => {
+  it('balance dibawa apa adanya dari service dan kolom internal tidak bocor', () => {
     const now = new Date('2026-12-21T03:00:00.000Z');
     const account = Object.assign(new Account(), {
       id: 'b9a3c0de-1111-4222-8333-444455556666',
@@ -160,6 +160,7 @@ describe('ResponseAccountDto', () => {
       type: AccountType.BANK,
       icon: 'bank',
       openingBalance: 2500000,
+      balance: 1750000,
       archivedAt: null,
       createdAt: now,
       updatedAt: now,
@@ -177,7 +178,7 @@ describe('ResponseAccountDto', () => {
       type: 'bank',
       icon: 'bank',
       openingBalance: 2500000,
-      balance: 2500000,
+      balance: 1750000,
       archivedAt: null,
       createdAt: now,
       updatedAt: now,

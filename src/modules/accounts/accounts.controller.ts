@@ -1,14 +1,24 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
+  HttpCode,
+  HttpStatus,
   Param,
   Patch,
   Post,
   Query,
   UseGuards,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import {
+  ApiBearerAuth,
+  ApiConflictResponse,
+  ApiNoContentResponse,
+  ApiNotFoundResponse,
+  ApiOperation,
+  ApiTags,
+} from '@nestjs/swagger';
 import { plainToInstance } from 'class-transformer';
 import { BaseSuccessResponse } from 'src/common/bases/base.response';
 import { PathParameterDto } from 'src/common/dto/path-paramater.dto';
@@ -32,8 +42,9 @@ const toResponse = <T extends Account | Account[]>(accounts: T) =>
   });
 
 /**
- * Akun/dompet (F04), kontrak §2.3 #8–#10. Tanpa `DELETE` di Sprint 1 (K-3): akun diarsip
- * lewat `PATCH { archived: true }`. `userId` selalu dari token; akun pengguna lain → 404.
+ * Akun/dompet (F04), kontrak §2.3 #8–#10 dan S2 #20 (`DELETE`). Akun yang pernah dipakai
+ * transaksi tidak bisa dihapus (409); arsipkan lewat `PATCH { archived: true }`. `userId`
+ * selalu dari token; akun pengguna lain → 404.
  */
 @Controller('accounts')
 @ApiTags('Accounts')
@@ -101,5 +112,25 @@ export class AccountsController {
   ): Promise<BaseSuccessResponse<ResponseAccountDto>> {
     const account = await this.accountsService.update(userId, id, dto);
     return { data: toResponse(account) };
+  }
+
+  @Delete(':id')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @ApiOperation({
+    summary: 'Hapus akun permanen; ditolak bila pernah dipakai transaksi',
+  })
+  @ApiNoContentResponse({ description: 'Akun terhapus.' })
+  @ApiNotFoundResponse({
+    description: '`notFound`: akun tidak ada atau milik pengguna lain',
+  })
+  @ApiConflictResponse({
+    description:
+      '`accountHasTransactions`: ada transaksi (termasuk yang sudah dihapus) yang merujuk akun',
+  })
+  async remove(
+    @CurrentUser('id') userId: string,
+    @Param() { id }: PathParameterDto,
+  ): Promise<void> {
+    await this.accountsService.remove(userId, id);
   }
 }
