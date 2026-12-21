@@ -22,6 +22,21 @@ function toCamelCase(str: string): string {
   return str.replace(/\s+(.)/g, (match, group1) => group1.toUpperCase());
 }
 
+/**
+ * Normalisasi body 400 menjadi daftar error datar:
+ * - array (template `BadRequestException([...])`) dipakai apa adanya;
+ * - `{ message: [...] }` (BadRequestException bawaan Nest) → `message`;
+ * - selain itu dibungkus satu elemen.
+ */
+function toValidationErrors(body: string | object): unknown[] {
+  if (Array.isArray(body)) return body;
+  if (typeof body === 'object' && 'message' in body) {
+    const { message } = body;
+    return Array.isArray(message) ? message : [message];
+  }
+  return [body];
+}
+
 @Catch()
 export class AllExceptionFilter implements ExceptionFilter {
   constructor() {}
@@ -96,19 +111,11 @@ export class AllExceptionFilter implements ExceptionFilter {
     if (isHttpException && status === HttpStatus.BAD_REQUEST) {
       const responseBody = exception.getResponse();
 
-      // Format response untuk validationError
+      // Format response untuk validationError. Template `BadRequestException` bisa
+      // membawa array `BaseExceptionResponse` langsung; jangan dibungkus lagi.
       response.status(status).json({
         type: 'validationError',
-        errors:
-          typeof responseBody === 'object' &&
-          'message' in responseBody &&
-          Array.isArray((responseBody as any)['message'])
-            ? (responseBody as any)['message']
-            : [
-                typeof responseBody === 'object' && 'message' in responseBody
-                  ? (responseBody as any)['message']
-                  : responseBody,
-              ],
+        errors: toValidationErrors(responseBody),
         timestamp: new Date().toISOString(),
       });
 
