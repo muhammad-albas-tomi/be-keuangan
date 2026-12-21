@@ -31,7 +31,7 @@ jobs:
         env:
           POSTGRES_USER: keuangan
           POSTGRES_PASSWORD: keuangan
-          POSTGRES_DB: keuangan
+          POSTGRES_DB: keuangan_test
         ports: ['5434:5432']
         options: >-
           --health-cmd "pg_isready -U keuangan" --health-interval 5s --health-retries 10
@@ -40,7 +40,10 @@ jobs:
       DATABASE_PORT: 5434
       DATABASE_USERNAME: keuangan
       DATABASE_PASSWORD: keuangan
-      DATABASE_NAME: keuangan
+      # DB e2e terpisah, sama dengan default test/setup-e2e.ts.
+      DATABASE_NAME: keuangan_test
+      # Secret khusus CI (bukan secret produksi); ConfigModule menolak boot tanpa nilai ≥ 32 karakter.
+      JWT_ACCESS_SECRET: ci-only-jwt-access-secret-not-for-production
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -54,4 +57,4 @@ jobs:
       - run: pnpm exec eslint "{src,test}/**/*.ts"
       - run: pnpm build
       - run: pnpm test
-      - run: pnpm test:e2e --passWithNoTests
+      - run: pnpm test:e2e

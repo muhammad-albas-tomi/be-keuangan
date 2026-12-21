@@ -9,6 +9,8 @@ services:
       - '${DATABASE_PORT:-5434}:5432'
     volumes:
       - pgdata:/var/lib/postgresql/data
+      # Membuat DB e2e `keuangan_test`. Hanya berlaku pada volume baru (lihat file SQL-nya).
+      - ./docker/postgres/initdb:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ['CMD-SHELL', 'pg_isready -U $${POSTGRES_USER}']
       interval: 5s
