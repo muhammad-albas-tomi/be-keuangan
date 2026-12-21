@@ -9,6 +9,7 @@ import { Request, Response } from 'express';
 import { QueryFailedError } from 'typeorm';
 import { BaseErrorResponse, BaseExceptionResponse } from '../base.response';
 import { SentryExceptionCaptured } from '@sentry/nestjs';
+import { UnauthorizedException } from './templates/unauthorized.exception';
 
 function toCamelCase(str: string): string {
   if (typeof str !== 'string') {
@@ -37,12 +38,40 @@ function toValidationErrors(body: string | object): unknown[] {
   return [body];
 }
 
+/**
+ * FK 23503 `userId → users(id)`: pemilik baris sudah tidak ada. Satu-satunya sumber yang sah adalah
+ * access token yang masih berlaku milik akun yang sudah dihapus (D-20; guard JWT stateless), jadi
+ * dipetakan ke 401 `tokenInvalid` seperti `GET /me`. FK lain tetap 500. Dikenali dari `detail`
+ * Postgres (`Key (userId)=(…) is not present in table "users".`), bukan nama constraint yang di-hash.
+ */
+const MISSING_USER_FK_DETAIL =
+  /^Key \("?userId"?\)=\(.*\) is not present in table "users"\.$/;
+
+export function isMissingUserForeignKey(exception: unknown): boolean {
+  if (!(exception instanceof QueryFailedError)) return false;
+  const { code, detail } = exception as unknown as {
+    code?: string;
+    detail?: unknown;
+  };
+  return (
+    code === '23503' &&
+    typeof detail === 'string' &&
+    MISSING_USER_FK_DETAIL.test(detail)
+  );
+}
+
 @Catch()
 export class AllExceptionFilter implements ExceptionFilter {
   constructor() {}
 
   @SentryExceptionCaptured()
-  async catch(exception: unknown, host: ArgumentsHost): Promise<void> {
+  async catch(thrown: unknown, host: ArgumentsHost): Promise<void> {
+    const exception: unknown = isMissingUserForeignKey(thrown)
+      ? new UnauthorizedException(
+          'tokenInvalid',
+          'Access token is invalid or expired.',
+        )
+      : thrown;
     const ctx = host.switchToHttp();
     const response = ctx.getResponse<Response>();
     const request = ctx.getRequest<Request>();

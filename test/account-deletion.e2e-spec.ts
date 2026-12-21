@@ -262,6 +262,27 @@ describe('Hapus akun DELETE /me (e2e)', () => {
       );
     });
 
+    it.each([
+      [
+        '/api/v1/accounts',
+        { name: 'X', type: 'cash', icon: 'wallet', openingBalance: 1 },
+      ],
+      ['/api/v1/categories', { name: 'X', kind: 'fixed' }],
+    ])(
+      'token akun terhapus untuk POST %s → 401 tokenInvalid (FK userId), bukan 500',
+      async (path, body) => {
+        const victim = await signUp('korban');
+        await deleteMe(victim.accessToken, { password: victim.password });
+
+        const res = await request(http)
+          .post(path)
+          .set('Authorization', bearer(victim.accessToken))
+          .send(body);
+
+        expectClientError(res, 401, 'tokenInvalid');
+      },
+    );
+
     it('email dan username langsung bebas dipakai lagi (tidak ada sisa soft delete)', async () => {
       const victim = await signUp('korban');
 
