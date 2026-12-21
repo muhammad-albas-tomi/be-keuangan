@@ -4,7 +4,10 @@
     "json",
     "ts"
   ],
-  "rootDir": ".",
+  "rootDir": "..",
+  "roots": [
+    "<rootDir>/test"
+  ],
   "testEnvironment": "node",
   "testRegex": ".e2e-spec.ts$",
   "transform": {
@@ -12,5 +15,9 @@
   },
   "moduleNameMapper": {
     "^src/(.*)$": "<rootDir>/src/$1"
-  }
+  },
+  "setupFiles": [
+    "<rootDir>/test/setup-e2e.ts"
+  ],
+  "maxWorkers": 1
 }
