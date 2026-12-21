@@ -1,0 +1,425 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "toLocalDate-jakarta-sebelum-tengah-malam",
+      "description": "16:59:59.999Z = 23:59:59.999 WIB, masih 31 Des",
+      "fn": "toLocalDate",
+      "input": { "instant": "2026-12-31T16:59:59.999Z", "timeZone": "Asia/Jakarta" },
+      "expected": "2026-12-31"
+    },
+    {
+      "id": "toLocalDate-jakarta-lewat-tengah-malam",
+      "description": "17:00Z = 00:00 WIB, sudah 1 Jan tahun berikutnya (BR-7)",
+      "fn": "toLocalDate",
+      "input": { "instant": "2026-12-31T17:00:00.000Z", "timeZone": "Asia/Jakarta" },
+      "expected": "2027-01-01"
+    },
+    {
+      "id": "toLocalDate-utc-instan-sama",
+      "description": "Instan yang sama di UTC masih 31 Des",
+      "fn": "toLocalDate",
+      "input": { "instant": "2026-12-31T17:00:00.000Z", "timeZone": "UTC" },
+      "expected": "2026-12-31"
+    },
+    {
+      "id": "toLocalDate-offset-eksplisit",
+      "description": "Offset +07:00 diterima; 00:30 WIB = 1 Jan",
+      "fn": "toLocalDate",
+      "input": { "instant": "2027-01-01T00:30:00+07:00", "timeZone": "Asia/Jakarta" },
+      "expected": "2027-01-01"
+    },
+    {
+      "id": "toLocalDate-tanpa-offset",
+      "description": "Instan tanpa offset bergantung zona mesin, ditolak",
+      "fn": "toLocalDate",
+      "input": { "instant": "2026-12-31T17:00:00", "timeZone": "Asia/Jakarta" },
+      "expectedError": "RangeError"
+    },
+    {
+      "id": "toLocalDate-zona-tidak-valid",
+      "description": "Zona waktu bukan IANA",
+      "fn": "toLocalDate",
+      "input": { "instant": "2026-12-31T17:00:00.000Z", "timeZone": "Asia/Atlantis" },
+      "expectedError": "RangeError"
+    },
+    {
+      "id": "periodFor-bulan-31-hari",
+      "description": "Januari 2027, mulai tgl 1: 31 hari; 15 Jan → N = 31 − 15 + 1 = 17",
+      "fn": "periodFor",
+      "input": { "today": "2027-01-15", "periodStartDay": 1 },
+      "expected": { "start": "2027-01-01", "end": "2027-01-31", "totalDays": 31, "daysLeft": 17 }
+    },
+    {
+      "id": "periodFor-bulan-28-hari",
+      "description": "Februari 2027 (bukan kabisat): 28 hari; 1 Feb → N = 28",
+      "fn": "periodFor",
+      "input": { "today": "2027-02-01", "periodStartDay": 1 },
+      "expected": { "start": "2027-02-01", "end": "2027-02-28", "totalDays": 28, "daysLeft": 28 }
+    },
+    {
+      "id": "periodFor-bulan-29-hari",
+      "description": "Februari 2028 (kabisat): 29 hari; 29 Feb → N = 1",
+      "fn": "periodFor",
+      "input": { "today": "2028-02-29", "periodStartDay": 1 },
+      "expected": { "start": "2028-02-01", "end": "2028-02-29", "totalDays": 29, "daysLeft": 1 }
+    },
+    {
+      "id": "periodFor-bulan-30-hari",
+      "description": "April 2027: 30 hari; 11 Apr (hari ke-11) → N = 30 − 11 + 1 = 20",
+      "fn": "periodFor",
+      "input": { "today": "2027-04-11", "periodStartDay": 1 },
+      "expected": { "start": "2027-04-01", "end": "2027-04-30", "totalDays": 30, "daysLeft": 20 }
+    },
+    {
+      "id": "periodFor-tgl25-lintas-bulan",
+      "description": "Mulai tgl 25, 10 Mar 2027: 25 Feb–24 Mar = 4 + 24 = 28 hari; N = 24 − 10 + 1 = 15",
+      "fn": "periodFor",
+      "input": { "today": "2027-03-10", "periodStartDay": 25 },
+      "expected": { "start": "2027-02-25", "end": "2027-03-24", "totalDays": 28, "daysLeft": 15 }
+    },
+    {
+      "id": "periodFor-tgl25-lintas-tahun-desember",
+      "description": "Mulai tgl 25, 30 Des 2026: 25 Des–24 Jan = 7 + 24 = 31 hari; N = 2 + 24 = 26",
+      "fn": "periodFor",
+      "input": { "today": "2026-12-30", "periodStartDay": 25 },
+      "expected": { "start": "2026-12-25", "end": "2027-01-24", "totalDays": 31, "daysLeft": 26 }
+    },
+    {
+      "id": "periodFor-tgl25-lintas-tahun-januari",
+      "description": "Mulai tgl 25, 5 Jan 2027 masih periode 25 Des 2026; N = 24 − 5 + 1 = 20",
+      "fn": "periodFor",
+      "input": { "today": "2027-01-05", "periodStartDay": 25 },
+      "expected": { "start": "2026-12-25", "end": "2027-01-24", "totalDays": 31, "daysLeft": 20 }
+    },
+    {
+      "id": "periodFor-tgl25-tepat-hari-mulai",
+      "description": "Tepat tgl 25 Jan 2027 memulai periode baru: 25 Jan–24 Feb = 7 + 24 = 31 hari",
+      "fn": "periodFor",
+      "input": { "today": "2027-01-25", "periodStartDay": 25 },
+      "expected": { "start": "2027-01-25", "end": "2027-02-24", "totalDays": 31, "daysLeft": 31 }
+    },
+    {
+      "id": "periodFor-clamp-31-februari-hari-mulai",
+      "description": "Mulai tgl 31, Feb 2027 di-clamp ke 28 Feb; berikutnya 31 Mar → 28 Feb–30 Mar = 1 + 30 = 31 hari",
+      "fn": "periodFor",
+      "input": { "today": "2027-02-28", "periodStartDay": 31 },
+      "expected": { "start": "2027-02-28", "end": "2027-03-30", "totalDays": 31, "daysLeft": 31 }
+    },
+    {
+      "id": "periodFor-clamp-31-sehari-sebelum-clamp",
+      "description": "Mulai tgl 31, 27 Feb 2027 masih periode 31 Jan; berakhir 27 Feb (sehari sebelum 28 Feb) → 1 + 27 = 28 hari, N = 1",
+      "fn": "periodFor",
+      "input": { "today": "2027-02-27", "periodStartDay": 31 },
+      "expected": { "start": "2027-01-31", "end": "2027-02-27", "totalDays": 28, "daysLeft": 1 }
+    },
+    {
+      "id": "periodFor-clamp-31-april",
+      "description": "Mulai tgl 31, April di-clamp ke 30 Apr; berikutnya 31 Mei → 30 Apr–30 Mei = 1 + 30 = 31 hari",
+      "fn": "periodFor",
+      "input": { "today": "2027-04-30", "periodStartDay": 31 },
+      "expected": { "start": "2027-04-30", "end": "2027-05-30", "totalDays": 31, "daysLeft": 31 }
+    },
+    {
+      "id": "periodFor-clamp-30-februari-kabisat",
+      "description": "Mulai tgl 30, Feb 2028 di-clamp ke 29 Feb; berikutnya 30 Mar → 29 Feb–29 Mar = 1 + 29 = 30 hari",
+      "fn": "periodFor",
+      "input": { "today": "2028-02-29", "periodStartDay": 30 },
+      "expected": { "start": "2028-02-29", "end": "2028-03-29", "totalDays": 30, "daysLeft": 30 }
+    },
+    {
+      "id": "periodFor-tanggal-mulai-di-luar-rentang",
+      "description": "periodStartDay harus 1–31",
+      "fn": "periodFor",
+      "input": { "today": "2027-01-15", "periodStartDay": 32 },
+      "expectedError": "RangeError"
+    },
+    {
+      "id": "periodFor-tanggal-tidak-ada",
+      "description": "29 Feb 2027 tidak ada",
+      "fn": "periodFor",
+      "input": { "today": "2027-02-29", "periodStartDay": 1 },
+      "expectedError": "RangeError"
+    },
+    {
+      "id": "savingsNeed-pas-dibagi",
+      "description": "Jan–Jun 2027 = 6 periode; ceil((10.000.000 − 1.000.000) / 6) = 1.500.000",
+      "fn": "savingsNeed",
+      "input": { "targetAmount": 10000000, "savedAmount": 1000000, "deadline": "2027-06-30", "today": "2027-01-15", "periodStartDay": 1 },
+      "expected": { "monthsLeft": 6, "amount": 1500000 }
+    },
+    {
+      "id": "savingsNeed-dibulatkan-ke-atas",
+      "description": "Jan–Mar 2027 = 3 periode; ceil(10.000.000 / 3) = ceil(3.333.333,33) = 3.333.334",
+      "fn": "savingsNeed",
+      "input": { "targetAmount": 10000000, "savedAmount": 0, "deadline": "2027-03-31", "today": "2027-01-15", "periodStartDay": 1 },
+      "expected": { "monthsLeft": 3, "amount": 3333334 }
+    },
+    {
+      "id": "savingsNeed-deadline-lewat",
+      "description": "Deadline 1 Des 2026 sudah lewat → monthsLeft = 1; 5.000.000 − 2.000.000 = 3.000.000",
+      "fn": "savingsNeed",
+      "input": { "targetAmount": 5000000, "savedAmount": 2000000, "deadline": "2026-12-01", "today": "2027-01-15", "periodStartDay": 1 },
+      "expected": { "monthsLeft": 1, "amount": 3000000 }
+    },
+    {
+      "id": "savingsNeed-sudah-tercapai",
+      "description": "Terkumpul ≥ target → 0; Jan–Des 2027 = 12 periode",
+      "fn": "savingsNeed",
+      "input": { "targetAmount": 5000000, "savedAmount": 5000000, "deadline": "2027-12-31", "today": "2027-01-15", "periodStartDay": 1 },
+      "expected": { "monthsLeft": 12, "amount": 0 }
+    },
+    {
+      "id": "savingsNeed-tgl25-deadline-periode-sama",
+      "description": "Mulai tgl 25: 26 Jan dan 24 Feb 2027 sama-sama periode 25 Jan → monthsLeft = 1",
+      "fn": "savingsNeed",
+      "input": { "targetAmount": 1000000, "savedAmount": 0, "deadline": "2027-02-24", "today": "2027-01-26", "periodStartDay": 25 },
+      "expected": { "monthsLeft": 1, "amount": 1000000 }
+    },
+    {
+      "id": "savingsNeed-tgl25-deadline-periode-berikutnya",
+      "description": "Mulai tgl 25: deadline 25 Feb 2027 masuk periode berikutnya → monthsLeft = 2; 1.000.000 / 2 = 500.000",
+      "fn": "savingsNeed",
+      "input": { "targetAmount": 1000000, "savedAmount": 0, "deadline": "2027-02-25", "today": "2027-01-26", "periodStartDay": 25 },
+      "expected": { "monthsLeft": 2, "amount": 500000 }
+    },
+    {
+      "id": "savingsNeed-bukan-integer",
+      "description": "Nominal pecahan ditolak",
+      "fn": "savingsNeed",
+      "input": { "targetAmount": 1000000, "savedAmount": 0.5, "deadline": "2027-02-25", "today": "2027-01-26", "periodStartDay": 25 },
+      "expectedError": "RangeError"
+    },
+    {
+      "id": "flexibleFund-contoh-prd-tabungan",
+      "description": "Target tabungan: F = 8.000.000 − 3.000.000 − 1.500.000 = 3.500.000",
+      "fn": "flexibleFund",
+      "input": { "income": 8000000, "fixedTotal": 3000000, "primaryGoal": { "type": "savings", "monthlyNeed": 1500000 } },
+      "expected": { "S": 1500000, "F": 3500000, "rejected": false, "maxRealistic": 5000000 }
+    },
+    {
+      "id": "flexibleFund-batas-belanja-di-bawah-sisa",
+      "description": "Target batas belanja C = 2.000.000: S = 0, F = min(2.000.000, 5.000.000) = 2.000.000",
+      "fn": "flexibleFund",
+      "input": { "income": 8000000, "fixedTotal": 3000000, "primaryGoal": { "type": "spending_cap", "cap": 2000000 } },
+      "expected": { "S": 0, "F": 2000000, "rejected": false, "maxRealistic": 5000000 }
+    },
+    {
+      "id": "flexibleFund-batas-belanja-di-atas-sisa",
+      "description": "C = 6.000.000 > P − T: F = min(6.000.000, 5.000.000) = 5.000.000",
+      "fn": "flexibleFund",
+      "input": { "income": 8000000, "fixedTotal": 3000000, "primaryGoal": { "type": "spending_cap", "cap": 6000000 } },
+      "expected": { "S": 0, "F": 5000000, "rejected": false, "maxRealistic": 5000000 }
+    },
+    {
+      "id": "flexibleFund-tanpa-target",
+      "description": "Tanpa target utama: S = 0, F = P − T = 5.000.000",
+      "fn": "flexibleFund",
+      "input": { "income": 8000000, "fixedTotal": 3000000, "primaryGoal": null },
+      "expected": { "S": 0, "F": 5000000, "rejected": false, "maxRealistic": 5000000 }
+    },
+    {
+      "id": "flexibleFund-br5-ditolak",
+      "description": "BR-5: S = 1.500.000 > P − T = 1.000.000 → ditolak, maxRealistic = 1.000.000, F = −500.000",
+      "fn": "flexibleFund",
+      "input": { "income": 4000000, "fixedTotal": 3000000, "primaryGoal": { "type": "savings", "monthlyNeed": 1500000 } },
+      "expected": { "S": 1500000, "F": -500000, "rejected": true, "maxRealistic": 1000000 }
+    },
+    {
+      "id": "flexibleFund-br5-tepat-batas",
+      "description": "S = P − T = 1.000.000 tidak melebihi → diterima, F = 0",
+      "fn": "flexibleFund",
+      "input": { "income": 4000000, "fixedTotal": 3000000, "primaryGoal": { "type": "savings", "monthlyNeed": 1000000 } },
+      "expected": { "S": 1000000, "F": 0, "rejected": false, "maxRealistic": 1000000 }
+    },
+    {
+      "id": "flexibleFund-br5-tagihan-melebihi-pemasukan",
+      "description": "P − T = −1.000.000: S = 100.000 ditolak, maxRealistic = max(0, −1.000.000) = 0",
+      "fn": "flexibleFund",
+      "input": { "income": 2000000, "fixedTotal": 3000000, "primaryGoal": { "type": "savings", "monthlyNeed": 100000 } },
+      "expected": { "S": 100000, "F": -1100000, "rejected": true, "maxRealistic": 0 }
+    },
+    {
+      "id": "flexibleFund-p-berubah-tengah-bulan",
+      "description": "P turun 8 jt → 7 jt di hari ke-11: F = 7.000.000 − 3.000.000 − 1.500.000 = 2.500.000",
+      "fn": "flexibleFund",
+      "input": { "income": 7000000, "fixedTotal": 3000000, "primaryGoal": { "type": "savings", "monthlyNeed": 1500000 } },
+      "expected": { "S": 1500000, "F": 2500000, "rejected": false, "maxRealistic": 4000000 }
+    },
+    {
+      "id": "flexibleFund-tipe-target-tidak-dikenal",
+      "description": "Tipe target di luar savings/spending_cap",
+      "fn": "flexibleFund",
+      "input": { "income": 8000000, "fixedTotal": 3000000, "primaryGoal": { "type": "debt", "monthlyNeed": 1 } },
+      "expectedError": "RangeError"
+    },
+    {
+      "id": "flexibleFund-bukan-integer",
+      "description": "Pemasukan pecahan ditolak",
+      "fn": "flexibleFund",
+      "input": { "income": 8000000.5, "fixedTotal": 3000000, "primaryGoal": null },
+      "expectedError": "RangeError"
+    },
+    {
+      "id": "dailyLimit-contoh-prd-hari-1",
+      "description": "PRD hari 1: floor(3.500.000 / 30) = 116.666 (sisa 20 dibawa, BR-1); rencana awal sama",
+      "fn": "dailyLimit",
+      "input": { "F": 3500000, "spentBeforeToday": 0, "spentToday": 0, "daysLeft": 30, "totalDays": 30 },
+      "expected": { "limit": 116666, "remainingToday": 116666, "remainingPeriod": 3500000, "status": "green", "initialPlan": 116666 }
+    },
+    {
+      "id": "dailyLimit-contoh-prd-hari-11",
+      "description": "PRD hari 11: U_prev = 1.400.000, N = 20 → (3.500.000 − 1.400.000) / 20 = 105.000",
+      "fn": "dailyLimit",
+      "input": { "F": 3500000, "spentBeforeToday": 1400000, "spentToday": 0, "daysLeft": 20, "totalDays": 30 },
+      "expected": { "limit": 105000, "remainingToday": 105000, "remainingPeriod": 2100000, "status": "green", "initialPlan": 116666 }
+    },
+    {
+      "id": "dailyLimit-hari-11-belanja-tidak-menggeser-batas",
+      "description": "D-01: s = 90.000 tidak mengubah B_h = 105.000; 5·90.000 = 450.000 ≥ 4·105.000 = 420.000 dan s ≤ B_h → kuning",
+      "fn": "dailyLimit",
+      "input": { "F": 3500000, "spentBeforeToday": 1400000, "spentToday": 90000, "daysLeft": 20, "totalDays": 30 },
+      "expected": { "limit": 105000, "remainingToday": 15000, "remainingPeriod": 2010000, "status": "yellow", "initialPlan": 116666 }
+    },
+    {
+      "id": "dailyLimit-carry-over-hari-2",
+      "description": "BR-4: hari 1 belanja 100.000 (< 116.666); hari 2 B_h = floor(3.400.000 / 29) = 117.241 (29 × 117.241 = 3.399.989)",
+      "fn": "dailyLimit",
+      "input": { "F": 3500000, "spentBeforeToday": 100000, "spentToday": 0, "daysLeft": 29, "totalDays": 30 },
+      "expected": { "limit": 117241, "remainingToday": 117241, "remainingPeriod": 3400000, "status": "green", "initialPlan": 116666 }
+    },
+    {
+      "id": "dailyLimit-p-berubah-tengah-bulan",
+      "description": "F baru 2.500.000 di hari 11: B_h = (2.500.000 − 1.400.000) / 20 = 55.000; rencana awal = floor(2.500.000 / 30) = 83.333",
+      "fn": "dailyLimit",
+      "input": { "F": 2500000, "spentBeforeToday": 1400000, "spentToday": 0, "daysLeft": 20, "totalDays": 30 },
+      "expected": { "limit": 55000, "remainingToday": 55000, "remainingPeriod": 1100000, "status": "green", "initialPlan": 83333 }
+    },
+    {
+      "id": "dailyLimit-bulan-28-hari",
+      "description": "Periode 28 hari: 2.800.000 / 28 = 100.000",
+      "fn": "dailyLimit",
+      "input": { "F": 2800000, "spentBeforeToday": 0, "spentToday": 0, "daysLeft": 28, "totalDays": 28 },
+      "expected": { "limit": 100000, "remainingToday": 100000, "remainingPeriod": 2800000, "status": "green", "initialPlan": 100000 }
+    },
+    {
+      "id": "dailyLimit-status-di-bawah-80",
+      "description": "B_h = 3.000.000 / 30 = 100.000; s = 79.999: 5·s = 399.995 < 400.000 → hijau",
+      "fn": "dailyLimit",
+      "input": { "F": 3000000, "spentBeforeToday": 0, "spentToday": 79999, "daysLeft": 30, "totalDays": 30 },
+      "expected": { "limit": 100000, "remainingToday": 20001, "remainingPeriod": 2920001, "status": "green", "initialPlan": 100000 }
+    },
+    {
+      "id": "dailyLimit-status-tepat-80",
+      "description": "s = 80.000 (tepat 80%): 5·s = 400.000 tidak < 400.000 → kuning",
+      "fn": "dailyLimit",
+      "input": { "F": 3000000, "spentBeforeToday": 0, "spentToday": 80000, "daysLeft": 30, "totalDays": 30 },
+      "expected": { "limit": 100000, "remainingToday": 20000, "remainingPeriod": 2920000, "status": "yellow", "initialPlan": 100000 }
+    },
+    {
+      "id": "dailyLimit-status-tepat-100",
+      "description": "s = 100.000 (tepat 100%): s ≤ B_h → kuning, sisa hari ini 0",
+      "fn": "dailyLimit",
+      "input": { "F": 3000000, "spentBeforeToday": 0, "spentToday": 100000, "daysLeft": 30, "totalDays": 30 },
+      "expected": { "limit": 100000, "remainingToday": 0, "remainingPeriod": 2900000, "status": "yellow", "initialPlan": 100000 }
+    },
+    {
+      "id": "dailyLimit-status-di-atas-100",
+      "description": "s = 100.001 > B_h → merah, sisa hari ini −1",
+      "fn": "dailyLimit",
+      "input": { "F": 3000000, "spentBeforeToday": 0, "spentToday": 100001, "daysLeft": 30, "totalDays": 30 },
+      "expected": { "limit": 100000, "remainingToday": -1, "remainingPeriod": 2899999, "status": "red", "initialPlan": 100000 }
+    },
+    {
+      "id": "dailyLimit-br3-dana-habis-tepat-nol",
+      "description": "BR-3: F − U_prev = 0 → B_h = 0, merah walau s = 0",
+      "fn": "dailyLimit",
+      "input": { "F": 3500000, "spentBeforeToday": 3500000, "spentToday": 0, "daysLeft": 5, "totalDays": 30 },
+      "expected": { "limit": 0, "remainingToday": 0, "remainingPeriod": 0, "status": "red", "initialPlan": 116666 }
+    },
+    {
+      "id": "dailyLimit-br3-dana-minus",
+      "description": "BR-3: F − U_prev = −100.000, s = 10.000 → B_h = 0, sisa hari ini −10.000, sisa periode −110.000, merah",
+      "fn": "dailyLimit",
+      "input": { "F": 3500000, "spentBeforeToday": 3600000, "spentToday": 10000, "daysLeft": 5, "totalDays": 30 },
+      "expected": { "limit": 0, "remainingToday": -10000, "remainingPeriod": -110000, "status": "red", "initialPlan": 116666 }
+    },
+    {
+      "id": "dailyLimit-bh-nol-tanpa-belanja-kuning",
+      "description": "Sisa dana 19 < N = 20 → B_h = floor(19 / 20) = 0; s = 0 → kuning (D-02 langkah 2)",
+      "fn": "dailyLimit",
+      "input": { "F": 3500000, "spentBeforeToday": 3499981, "spentToday": 0, "daysLeft": 20, "totalDays": 30 },
+      "expected": { "limit": 0, "remainingToday": 0, "remainingPeriod": 19, "status": "yellow", "initialPlan": 116666 }
+    },
+    {
+      "id": "dailyLimit-bh-nol-ada-belanja-merah",
+      "description": "B_h = 0 dan s = 5 > 0 → merah; sisa periode 19 − 5 = 14",
+      "fn": "dailyLimit",
+      "input": { "F": 3500000, "spentBeforeToday": 3499981, "spentToday": 5, "daysLeft": 20, "totalDays": 30 },
+      "expected": { "limit": 0, "remainingToday": -5, "remainingPeriod": 14, "status": "red", "initialPlan": 116666 }
+    },
+    {
+      "id": "dailyLimit-f-negatif",
+      "description": "F = −500.000 (tagihan + tabungan melebihi pemasukan): B_h = 0, merah, rencana awal 0",
+      "fn": "dailyLimit",
+      "input": { "F": -500000, "spentBeforeToday": 0, "spentToday": 0, "daysLeft": 30, "totalDays": 30 },
+      "expected": { "limit": 0, "remainingToday": 0, "remainingPeriod": -500000, "status": "red", "initialPlan": 0 }
+    },
+    {
+      "id": "dailyLimit-bukan-integer",
+      "description": "F pecahan ditolak",
+      "fn": "dailyLimit",
+      "input": { "F": 3500000.5, "spentBeforeToday": 0, "spentToday": 0, "daysLeft": 30, "totalDays": 30 },
+      "expectedError": "RangeError"
+    },
+    {
+      "id": "dailyLimit-melebihi-safe-integer",
+      "description": "spentToday = 2^53 bukan safe integer",
+      "fn": "dailyLimit",
+      "input": { "F": 3500000, "spentBeforeToday": 0, "spentToday": 9007199254740992, "daysLeft": 30, "totalDays": 30 },
+      "expectedError": "RangeError"
+    },
+    {
+      "id": "dailyLimit-string-angka",
+      "description": "Nominal berupa string ditolak",
+      "fn": "dailyLimit",
+      "input": { "F": "3500000", "spentBeforeToday": 0, "spentToday": 0, "daysLeft": 30, "totalDays": 30 },
+      "expectedError": "RangeError"
+    },
+    {
+      "id": "dailyLimit-sisa-hari-melebihi-periode",
+      "description": "N harus 1..totalDays",
+      "fn": "dailyLimit",
+      "input": { "F": 3500000, "spentBeforeToday": 0, "spentToday": 0, "daysLeft": 31, "totalDays": 30 },
+      "expectedError": "RangeError"
+    },
+    {
+      "id": "dailySnapshot-sisa-dibawa",
+      "description": "B_h = 105.000, s = 90.000 → carry-over 15.000",
+      "fn": "dailySnapshot",
+      "input": { "limit": 105000, "spentToday": 90000, "status": "yellow" },
+      "expected": { "plannedLimit": 105000, "spent": 90000, "carryOver": 15000, "status": "yellow" }
+    },
+    {
+      "id": "dailySnapshot-lebih-belanja",
+      "description": "B_h = 100.000, s = 130.000 → carry-over −30.000",
+      "fn": "dailySnapshot",
+      "input": { "limit": 100000, "spentToday": 130000, "status": "red" },
+      "expected": { "plannedLimit": 100000, "spent": 130000, "carryOver": -30000, "status": "red" }
+    },
+    {
+      "id": "dailySnapshot-bh-nol",
+      "description": "B_h = 0, s = 0 → carry-over 0",
+      "fn": "dailySnapshot",
+      "input": { "limit": 0, "spentToday": 0, "status": "yellow" },
+      "expected": { "plannedLimit": 0, "spent": 0, "carryOver": 0, "status": "yellow" }
+    },
+    {
+      "id": "dailySnapshot-status-tidak-valid",
+      "description": "Status di luar green/yellow/red",
+      "fn": "dailySnapshot",
+      "input": { "limit": 100000, "spentToday": 0, "status": "blue" },
+      "expectedError": "RangeError"
+    }
+  ]
+}

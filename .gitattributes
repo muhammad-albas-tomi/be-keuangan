@@ -1,0 +1,3 @@
+# Engine batas harian disalin byte-identik ke fe-keuangan dan dicek lewat
+# ENGINE_SHA256 (D-07). Jangan biarkan git mengonversi akhir baris.
+src/shared/budget-engine/** -text
