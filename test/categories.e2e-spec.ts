@@ -507,6 +507,9 @@ describe('Kategori F06 (e2e)', () => {
       [{ status: 'deleted' }, 'isIn', 'status'],
       [{ kind: 'monthly' }, 'isIn', 'kind'],
       [{ limit: '101' }, 'max', 'limit'],
+      [{ search: 'x' }, 'whitelistValidation', 'search'],
+      [{ withDeleted: 'true' }, 'whitelistValidation', 'withDeleted'],
+      [{ onlyDeleted: 'true' }, 'whitelistValidation', 'onlyDeleted'],
     ])('400 untuk query %p', async (query, code, attr) => {
       const res = await list(carolAuth, query);
       expectError(res, 400, 'validationError', code, attr);
