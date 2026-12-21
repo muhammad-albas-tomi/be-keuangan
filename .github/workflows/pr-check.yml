@@ -1,0 +1,57 @@
+name: PR Check
+
+on:
+  pull_request:
+    branches: [dev, main, 'feat/**']
+
+jobs:
+  guard:
+    name: Branch Guard
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Validate source branch
+        env:
+          BASE: ${{ github.base_ref }}
+          HEAD: ${{ github.head_ref }}
+        run: |
+          echo "PR: $HEAD -> $BASE"
+          case "$BASE" in
+            feat/*) case "$HEAD" in task/*) ;; *) echo "::error::PR ke feat/* hanya dari task/*"; exit 1 ;; esac ;;
+            dev) case "$HEAD" in feat/*|fix/*|chore/*|ci/*) ;; *) echo "::error::PR ke dev hanya dari feat/*, fix/*, chore/*, ci/*"; exit 1 ;; esac ;;
+            main) case "$HEAD" in dev|hotfix/*) ;; *) echo "::error::PR ke main hanya dari dev atau hotfix/*"; exit 1 ;; esac ;;
+          esac
+
+  check:
+    name: Lint, Test, Build
+    needs: guard
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: keuangan
+          POSTGRES_PASSWORD: keuangan
+          POSTGRES_DB: keuangan
+        ports: ['5434:5432']
+        options: >-
+          --health-cmd "pg_isready -U keuangan" --health-interval 5s --health-retries 10
+    env:
+      DATABASE_HOST: localhost
+      DATABASE_PORT: 5434
+      DATABASE_USERNAME: keuangan
+      DATABASE_PASSWORD: keuangan
+      DATABASE_NAME: keuangan
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec eslint "{src,test}/**/*.ts"
+      - run: pnpm build
+      - run: pnpm test
+      - run: pnpm test:e2e --passWithNoTests

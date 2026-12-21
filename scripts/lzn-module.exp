@@ -1,0 +1,70 @@
+#!/usr/bin/expect -f
+# Driver non-interaktif untuk `lzn module` (LazyNest) agar bisa dipakai agent/CI.
+# Pemakaian:
+#   pnpm lzn:module <NamaModul> <attr>:<tipe>[:u|:n][:enum1|enum2]...
+#   tipe  : string | number | boolean | date | enum
+#   u     : unique, n : nullable (non-enum saja)
+#   enum  : nilai dipisah '|' pada field ke-3, mis. type:enum:cash|bank|ewallet
+# Contoh: pnpm lzn:module account name:string type:enum:cash|bank|ewallet note:string:n
+set timeout 120
+if {[llength $argv] < 2} { puts "usage: lzn-module.exp <Module> <attr:type[:flag]>..."; exit 2 }
+set name [lindex $argv 0]
+set attrs [lrange $argv 1 end]
+set n [llength $attrs]
+spawn pnpm exec lzn module
+expect "module name"
+send "$name\r"
+set i 0
+foreach a $attrs {
+  set parts [split $a ":"]
+  set aname [lindex $parts 0]
+  set atype [lindex $parts 1]
+  set flag  [lindex $parts 2]
+  expect "attribute name"
+  send "$aname\r"
+  expect "attribute type"
+  switch -- $atype {
+    string  { set d 0 }
+    number  { set d 1 }
+    boolean { set d 2 }
+    date    { set d 3 }
+    enum    { set d 4 }
+    default { puts "tipe tidak dikenal: $atype"; exit 2 }
+  }
+  for {set k 0} {$k < $d} {incr k} { send "\033\[B"; after 80 }
+  send "\r"
+  if {$atype eq "enum"} {
+    set vals [split $flag "|"]
+    set m [llength $vals]
+    set j 0
+    foreach v $vals {
+      expect "enum value"
+      send "$v\r"
+      incr j
+      expect "Add more value?"
+      if {$j < $m} { send "y\r" } else { send "n\r" }
+    }
+  } else {
+    expect "Unique?"
+    if {$flag eq "u"} {
+      send "y\r"
+    } else {
+      send "n\r"
+      expect "Nullable?"
+      if {$flag eq "n"} { send "y\r" } else { send "n\r" }
+    }
+  }
+  incr i
+  expect "Add more attribute?"
+  if {$i < $n} { send "y\r" } else { send "n\r" }
+}
+expect "controller configs"
+send "\r"
+expect eof
+catch wait result
+# Bug LazyNest 1.5.0: templates/config-files ikut tersalin ke src/modules.
+file delete -force src/modules/config-files
+set slug [string tolower [regsub -all {[^A-Za-z0-9]+} $name "-"]]
+exec pnpm exec prettier --write src/modules/$slug >@ stdout
+puts "Modul src/modules/$slug dibuat. Daftarkan manual di src/app.module.ts (LazyNest tidak melakukannya)."
+exit [lindex $result 3]

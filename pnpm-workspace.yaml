@@ -1,0 +1,6 @@
+allowBuilds:
+  '@nestjs/core': false
+  '@parcel/watcher': false
+  '@scarf/scarf': false
+  '@sentry/cli': true
+  unrs-resolver: true
