@@ -20,10 +20,12 @@ export class BaseValidationPipe implements PipeTransform {
       return value;
     }
 
-    const object = plainToInstance<object, unknown>(metatype, value) as Record<
-      string,
-      unknown
-    >;
+    // Request tanpa body → `value` undefined; `plainToInstance` mengembalikannya apa adanya
+    // dan `validate(undefined)` melempar (500). Perlakukan sebagai objek kosong → 400 per field.
+    const object = plainToInstance<object, unknown>(
+      metatype,
+      value ?? {},
+    ) as Record<string, unknown>;
     // Properti yang tidak dideklarasikan di DTO → 400 `whitelistValidation` (cegah mass assignment).
     const errors: ValidationError[] = await validate(object, {
       whitelist: true,
