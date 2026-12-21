@@ -16,7 +16,11 @@ src/
   config/        # ConfigModule global + validasi env saat boot (env.validation.ts)
   database/      # DataSource TypeORM + migrations/
   modules/       # modul fitur (pola LazyNest)
-    auth/        # auth-core.module.ts (JWT global), guards/, decorators/
+    auth/        # auth-core.module.ts (JWT global), guards/, decorators/ (S1-BE-3);
+                 # AuthModule: register/login/refresh/logout, session/, password/, security/ (S1-BE-4, §5)
+    users/       # entities/user.entity.ts, UsersModule, MeController (GET/PATCH /me), validators/is-time-zone.validator.ts
+    categories/  # F06 kategori: CRUD tanpa DELETE, arsip via PATCH, seedDefaults (S1-BE-5)
+    accounts/    # F04 akun/dompet: CRUD tanpa DELETE, arsip via PATCH (S1-BE-6)
   shared/
     budget-engine/  # engine batas harian (kanonik, D-07)
 scripts/
@@ -54,7 +58,7 @@ Temuan saat `lzn init` di proyek Nest 11, dan perbaikannya:
 - **Entitas** `extends UserOwnedEntity`: kolom `userId uuid` ber-indeks + `@ManyToOne(() => User, { onDelete: 'CASCADE' })` (relasi `user`). Hard delete D-20 cukup `DELETE FROM users`; semua baris milik pengguna ikut terhapus oleh FK.
 - **Service** `extends UserScopedService<T>`; constructor memanggil `super(repository)`. Antarmuka (beku, §2.6 breakdown Sprint 1):
   - `findAllForUser(userId, query: QueryParameterDto, where?)` → `[T[], number]`. `where` digabung dengan `userId` (`userId` selalu menang). Memakai `page`, `limit`, `isPaginate`, `orderBy`; `search`, `withDeleted`, `onlyDeleted` **diabaikan**.
-  - `findOneForUserOrFail(userId, id)` → 404 `notFound` (`attr: 'id'`) bila baris tidak ada **atau** milik pengguna lain; body error identik untuk kedua kasus.
+  - `findOneForUserOrFail(userId, id)` → 404 `notFound` (`attr: 'id'`) bila baris tidak ada **atau** milik pengguna lain; body error identik untuk kedua kasus. Query memfilter `deletedAt IS NULL`, jadi baris yang di-soft-delete juga → 404 (perbaikan G1 `c4573a8`; `updateForUser` memakai filter yang sama).
   - `createForUser(userId, data, manager?)`: `userId` dari argumen; `userId` dan relasi `user` di `data` diabaikan. Memakai `INSERT` (bukan `save`), sehingga `id` yang sudah ada tidak menimpa baris lain — bentrok PK → 23505 → 409. Baris dibaca ulang setelah insert agar default DB melewati transformer. `manager` dipakai untuk transaksi (mis. `seedDefaults`).
   - `updateForUser(userId, id, data)`: `id`, `userId`, `user` di `data` diabaikan; `UPDATE … WHERE id AND userId AND deletedAt IS NULL`, 0 baris → 404 `notFound`; lalu baca ulang. `data` kosong → hanya cek kepemilikan.
 - **`orderBy`**: format `field:ASC|DESC[,…]`, field harus ada di `orderableFields` (default `['createdAt', 'name']`, override di subclass). Di luar whitelist / arah bukan `ASC|DESC` → **ditolak** 400 `validationError` `{ code: 'isIn', attr: 'orderBy' }`. Default `createdAt:DESC`; `id ASC` selalu ditambahkan sebagai pemecah seri agar paginasi stabil.
@@ -96,7 +100,7 @@ ERROR [ExceptionHandler] Error: Konfigurasi environment tidak valid (lihat .env.
 | `DATABASE_HOST/PORT/USERNAME/PASSWORD/NAME` | – | lihat `.env.example` | `DATABASE_PORT` int |
 | `NODE_ENV`, `DSN_SENTRY` | – | – | tidak divalidasi |
 
-Catatan: `src/database/database.ts` (CLI migrasi `pnpm mg`/`pnpm mr`) memuat `ConfigModule` yang sama, jadi `.env` lokal juga butuh `JWT_ACCESS_SECRET` untuk menjalankan migrasi.
+Catatan: `src/database/database.ts` (CLI migrasi `pnpm mg`/`pnpm mr`) memakai `ConfigModule.forRoot()` **tanpa** validasi env app, jadi migrasi cukup butuh `DATABASE_*` (tidak menuntut `JWT_ACCESS_SECRET`).
 
 ### 4.2 Bootstrap HTTP
 `configureApp(app)` (`src/bootstrap/configure-app.ts`) dipanggil `main.ts` **dan** harness e2e agar perilakunya sama:
@@ -122,7 +126,7 @@ Filter (`AllExceptionFilter`) dan pipe (`BaseValidationPipe`) global didaftarkan
 - Tutup app di `afterAll` dengan `await app.close()`.
 
 ## 5. Autentikasi
-Target desain: DECISIONS D-18, D-19, D-20, D-12 (`refresh_tokens`), D-25. Alur register/login/refresh/logout ditulis S1-BE-4.
+Target desain: DECISIONS D-18, D-19, D-20, D-12 (`refresh_tokens`), D-25. Fondasi guard (§5.1) dari S1-BE-3; alur register/login/refresh/logout (§5.2–§5.7) dari S1-BE-4.
 
 ### 5.1 Fondasi guard (S1-BE-3)
 - **`AuthCoreModule`** (`src/modules/auth/auth-core.module.ts`, `@Global`, diimpor `AppModule` dan harness) mendaftarkan `JwtModule.registerAsync`: HS256, secret `JWT_ACCESS_SECRET`, `expiresIn` `JWT_ACCESS_TTL_SECONDS`, verifikasi hanya menerima `algorithms: ['HS256']` (token `alg: none`/algoritma lain ditolak). Mengekspor `JwtService` dan `JwtAuthGuard` ke semua modul.
@@ -140,6 +144,74 @@ Target desain: DECISIONS D-18, D-19, D-20, D-12 (`refresh_tokens`), D-25. Alur r
 - **`@CurrentUser()`** (`src/modules/auth/decorators/current-user.decorator.ts`): `@CurrentUser() user: IJwtPayload` atau `@CurrentUser('id') userId: string`. **Fail-closed:** dipakai tanpa `JwtAuthGuard` → 500, bukan `undefined` (mencegah query tanpa filter `userId`, D-15). Ambil `userId` hanya dari sini, jangan dari body.
 - **Validasi body:** properti yang tidak dideklarasikan DTO → 400 `{ type: "validationError", errors: [{ code: "whitelistValidation", detail, attr: "<properti>" }] }` (lihat §3).
 - Dependensi Sprint 1 sudah dipasang di G1 (dibekukan setelahnya): `@nestjs/jwt`, `cookie-parser`, `@node-rs/argon2` (prebuilt, tanpa build script), `@nestjs/throttler`.
+
+### 5.2 `AuthModule` (S1-BE-4)
+`src/modules/auth/auth.module.ts`. Belum didaftarkan di `AppModule` (S1-BE-8); e2e: `createTestApp({ imports: [AuthModule] })`.
+
+| Berkas | Isi |
+| --- | --- |
+| `auth.controller.ts` | `POST /auth/{register,login,refresh,logout}` |
+| `auth.service.ts` | `register` (cek bentrok, hash, insert), `login` (identifier → user, verifikasi sandi) |
+| `session/session.service.ts` | `issue`, `clear`, `refresh` (rotasi + reuse), `revoke` (logout) |
+| `session/refresh-token.ts` | buat token (32 byte CSPRNG, base64url), `hashRefreshToken` (sha256 hex), cek format |
+| `password/password.service.ts` | argon2id `hash` / `verify` |
+| `security/origin-allowlist.guard.ts` | `OriginAllowlistGuard` (§5.5) |
+| `security/auth-throttle.ts` | `AuthThrottlerGuard` + dekorator `AuthThrottle()` (§5.6) |
+| `auth.exceptions.ts` | pabrik error auth (kode katalog §2.5 breakdown) |
+| `identifier.ts` | `normalizeEmail`, `resolveIdentifier` |
+
+`guards/`, `decorators/`, `auth-core.module.ts` tetap milik fondasi (§5.1); guard/dekorator baru AuthModule ada di `security/`.
+
+**Ekspor untuk modul lain** (§2.6 breakdown):
+- `SessionService.issue(user: User, res) → ResponseAuthSessionDto`: membuat sesi (family baru), menyetel cookie. Dipakai juga provisioning S1-BE-8.
+- `SessionService.clear(res)`: menghapus cookie refresh (mis. `DELETE /me`).
+- `PasswordService.verify(hash, password)`: reauth `DELETE /me` (D-20). Tidak pernah melempar; hash rusak → `false`.
+- `OriginAllowlistGuard` dan `AuthThrottle()`: di-import langsung (`@UseGuards(OriginAllowlistGuard)`, `@AuthThrottle()`). `AuthThrottle()` butuh `AuthModule` terimpor di aplikasi/harness karena opsi throttler didaftarkan di sana.
+
+### 5.3 Register dan login (D-25)
+- **Sandi:** argon2id `m=19456 KiB, t=2, p=1` (minimum OWASP). Hash disimpan di `users.passwordHash`, tidak pernah keluar di respons.
+- **Register** `{ email, username, password, name }` → **201** `{ data: AuthSessionDto }` + cookie refresh.
+  - DTO menormalisasi: `email` trim+lowercase, `username` `normalizeUsername`, `name` trim. Validasi §2.4 (password 8–128).
+  - Bentrok dicek **sebelum** insert (`email` atau `username`, termasuk baris soft-deleted karena constraint unik mencakupnya). Hasil: 409 `conflictError` berisi `emailTaken` (`attr: 'email'`) dan/atau `usernameTaken` (`attr: 'username'`); bila keduanya bentrok, keduanya dikirim dalam `errors`.
+  - Race (dua register serentak): insert gagal 23505 → `QueryFailedError.driverError.constraint` dipetakan `USERS_EMAIL_UNIQUE` → `emailTaken`, `USERS_USERNAME_UNIQUE` → `usernameTaken`. Constraint lain diteruskan apa adanya.
+  - `timezone` / `periodStartDay` memakai default DB. **Belum** men-seed kategori (S1-BE-8 memasang provisioning).
+- **Login** `{ identifier, password }` → **200** `{ data: AuthSessionDto }` + cookie refresh.
+  - `identifier` di-trim; berisi `@` → cari `email = lower(identifier)`, selain itu → `username = normalizeUsername(identifier)`.
+  - Identifier tak dikenal, sandi salah, atau hash rusak → **401 `invalidCredentials`** dengan body identik (kecuali `timestamp`). Untuk identifier tak dikenal tetap dijalankan satu verifikasi argon2 terhadap hash tiruan (dibuat sekali per proses) supaya waktu respons tidak membocorkan keberadaan akun.
+- **Respons** `AuthSessionDto = { accessToken, expiresIn, user: UserDto }`. `accessToken` JWT HS256 `{ sub, email, iat, exp }` (TTL `JWT_ACCESS_TTL_SECONDS`); `expiresIn` = TTL itu dalam detik. Refresh token **tidak pernah** ada di body.
+
+### 5.4 Refresh token: cookie, rotasi, deteksi reuse (D-12, D-18)
+- **Cookie:** `refresh_token=<opak>; Max-Age=<REFRESH_TOKEN_TTL_DAYS·86400>; Path=/api/v1/auth; Expires=…; HttpOnly; Secure; SameSite=Strict`. `Secure` mengikuti `AUTH_COOKIE_SECURE`. Dihapus dengan atribut yang sama + `Max-Age=0` (nilai kosong). Path di-hardcode (`REFRESH_TOKEN_COOKIE_PATH`); wajib diubah bila prefix/versi global berubah.
+- **Token:** 32 byte CSPRNG base64url (43 karakter). DB hanya menyimpan sha256 hex (`refresh_tokens.tokenHash`, unik); token 256-bit acak tidak butuh salt/KDF lambat. Cookie yang tidak berformat 43 karakter base64url ditolak tanpa query DB.
+- **Family:** setiap `issue` (register/login) membuat `familyId` baru = satu sesi perangkat. Rotasi mempertahankan `familyId`. Kedaluwarsa geser: token hasil rotasi berumur `REFRESH_TOKEN_TTL_DAYS` sejak rotasi.
+- **`POST /auth/refresh`** (tanpa body, butuh Origin §5.5), dalam satu transaksi:
+
+  | Kondisi token cookie | Hasil |
+  | --- | --- |
+  | Tidak ada / format salah / hash tidak dikenal | 401 `refreshTokenInvalid` + cookie dihapus |
+  | Sudah dicabut (`revokedAt` terisi: hasil rotasi, logout, atau family dicabut) | **Seluruh family dicabut**, 401 `refreshTokenReused` + cookie dihapus |
+  | Belum dicabut tapi `expiresAt ≤ now` | 401 `refreshTokenInvalid` + cookie dihapus |
+  | Valid | `UPDATE … SET revokedAt = now WHERE id AND revokedAt IS NULL`, insert token baru di family yang sama, 200 `AuthSessionDto` + cookie baru |
+
+  Hasil gagal dikembalikan dari transaksi (bukan dilempar) supaya pencabutan family tetap ter-commit; error dilempar setelahnya.
+- **Refresh serentak dengan token yang sama:** `UPDATE` bersyarat `revokedAt IS NULL` membuat permintaan kedua menunggu kunci baris lalu memperbarui 0 baris → diperlakukan sebagai **reuse** (family dicabut, termasuk token yang baru saja diterbitkan permintaan pertama). Tidak ada masa tenggang. Konsekuensi untuk FE: refresh wajib *single-flight* lintas tab (satu refresh berjalan; tab lain menunggu hasilnya), kalau tidak pengguna ter-logout.
+- Sesi family lain (login di perangkat lain) tidak terpengaruh reuse.
+- Baris kedaluwarsa/dicabut belum dibersihkan otomatis (belum ada cron; kandidat job pembersihan di sprint cron). Semua baris ikut terhapus saat akun dihapus (`ON DELETE CASCADE`).
+
+### 5.5 Logout dan pemeriksaan Origin
+- **`POST /auth/logout`** (tanpa body, butuh Origin): cari token cookie; bila ada, cabut seluruh family-nya (`revokedAt = now` untuk baris yang belum dicabut). Selalu **204** + cookie dihapus, termasuk tanpa cookie, cookie rusak, atau token yang sudah dicabut (idempoten). Token yang di-logout lalu dipakai refresh → 401 `refreshTokenReused`.
+- **`OriginAllowlistGuard`** dipasang pada `refresh` dan `logout` (rute yang diautentikasi cookie): header `Origin` wajib ada dan **sama persis** dengan salah satu `CORS_ORIGINS` (skema, host, port; tanpa trailing slash). Tidak ada, `null`, atau berbeda → **403 `originNotAllowed`** (`type: clientError`) sebelum handler berjalan, jadi token tidak dirotasi/dicabut. Ini lapisan CSRF di atas `SameSite=Strict`.
+
+### 5.6 Throttle
+- `ThrottlerModule.forRootAsync` (modul global dari `@nestjs/throttler`) diimpor **di dalam `AuthModule`**; tidak ada `APP_GUARD`, jadi hanya rute ber-`@AuthThrottle()` yang dibatasi: register, login, dan (S1-BE-9) `DELETE /me`. `refresh`/`logout` tidak dibatasi.
+- Batas: `THROTTLE_AUTH_LIMIT` request per `THROTTLE_AUTH_TTL_SECONDS` per IP (`req.ip`, mengikuti `TRUST_PROXY`), dihitung **terpisah per rute**. Penghitungan terjadi di guard, sebelum validasi body.
+- Lewat batas → **429 `tooManyRequests`** (`type: clientError`) + header `Retry-After` (detik). `AuthThrottlerGuard` meng-override `throwThrottlingException` karena `ThrottlerException` bawaan (string) akan diformat filter global sebagai `internalServerError`.
+- Throttler memakai nama `default` supaya header standar (`Retry-After`, `X-RateLimit-*`) tanpa sufiks.
+- Penyimpanan in-memory per proses: dengan beberapa instance API, batas efektif = limit × jumlah instance (butuh storage bersama, mis. Redis, bila diskalakan).
+
+### 5.7 Uji
+- Unit (`pnpm test -- src/modules/auth`): argon2id + hash rusak, format/hash refresh token, `resolveIdentifier`, `OriginAllowlistGuard`, pemetaan 23505 → `emailTaken`/`usernameTaken`, jalur verifikasi tiruan untuk identifier tak dikenal.
+- E2E (`test/auth.e2e-spec.ts`): register (normalisasi, atribut cookie, hash tersimpan), `emailTaken`/`usernameTaken`/keduanya, validasi; login email dan username beda kapitalisasi; `invalidCredentials` identik untuk 5 variasi gagal; rotasi; reuse → family dicabut dan family lain utuh; token kedaluwarsa; Origin hilang/asing → 403 tanpa efek; logout idempoten; throttle → 429 + `Retry-After`. Penyimpanan throttle dikosongkan per tes (`ThrottlerStorageService.onApplicationShutdown()`), karena semua request supertest berasal dari IP yang sama.
 
 ## 6. Engine batas harian
 
@@ -213,5 +285,113 @@ Migrasi `src/database/migrations/1797834267529-CreateUsers.ts`.
 - Respons: `ResponseUserDto` (`src/modules/users/dto/response-user.dto.ts`) = `UserDto` kontrak: `id, email, username, name, timezone, periodStartDay, createdAt`. Pakai `plainToInstance(..., { excludeExtraneousValues: true })`.
 - Belum ada `notification_settings` (Sprint 4, migrasi tersendiri).
 
-### 7.2 Utilitas uji
+### 7.2 `refresh_tokens` (D-12, S1-BE-4)
+Migrasi `src/database/migrations/1797835471277-CreateRefreshTokens.ts`. Entitas `RefreshToken` (`src/modules/auth/entities/refresh-token.entity.ts`) `extends UserOwnedEntity`. Alur: §5.4.
+
+| Kolom | Tipe | Aturan |
+| --- | --- | --- |
+| `id`, `createdAt`, `updatedAt`, `deletedAt`, `createdBy`, `updatedBy`, `deletedBy` | | warisan `BaseEntity` (`deletedAt`/`*By` tidak dipakai) |
+| `userId` | uuid | FK `users(id)` `ON DELETE CASCADE`, indeks (warisan `UserOwnedEntity`) |
+| `tokenHash` | char(64) | sha256 hex token opak; unik `UQ_refresh_tokens_tokenHash` (`REFRESH_TOKENS_TOKEN_HASH_UNIQUE`) |
+| `familyId` | uuid | satu sesi login; indeks `IDX_refresh_tokens_familyId` (pencabutan family) |
+| `expiresAt` | timestamptz | `now + REFRESH_TOKEN_TTL_DAYS` saat diterbitkan/dirotasi |
+| `revokedAt` | timestamptz null | terisi saat dirotasi, logout, atau family dicabut |
+| `userAgent` | varchar(255) null | header `User-Agent` (dipotong 255) untuk audit sesi |
+
+- **Pengecualian D-15:** `refresh_tokens` tidak memakai `UserScopedService`. Pencarian saat refresh/logout berdasarkan `tokenHash` dari cookie (pengguna belum diketahui); kepemilikan berasal dari baris token itu sendiri. Tabel ini tidak diekspos lewat endpoint CRUD.
+
+### 7.3 `categories` (F06, D-11, D-13, D-15, D-23, S1-BE-5)
+Modul `src/modules/categories/` (generator `pnpm lzn:module`, lalu langkah manual CLAUDE.md). Endpoint: §8.3.
+
+| Kolom | Tipe | Catatan |
+| --- | --- | --- |
+| `userId` | uuid, indeks, FK `users` `ON DELETE CASCADE` | dari `UserOwnedEntity` (D-15) |
+| `name` | varchar(50) | di-trim di DTO; unik per pengguna, case-insensitive |
+| `kind` | enum `categories_kind` (`flexible`/`fixed`) | F06-2 |
+| `monthlyLimit` | bigint nullable + `bigintTransformer` | jatah default (D-11); CHECK `CHK_categories_monthly_limit`: `NULL` atau ≥ 1 |
+| `archivedAt` | timestamptz nullable | arsip F06-1; `null` = aktif. Bukan soft delete (`deletedAt` tidak dipakai) |
+
+- **Nama unik (A-2):** indeks unik ekspresi `UQ_categories_user_name` = `("userId", lower("name"))`, termasuk kategori yang diarsip. Ditulis manual di migrasi `CreateCategories` karena TypeORM tidak bisa memodelkan indeks ekspresi; di entity dideklarasikan `@Index(CATEGORIES_USER_NAME_UNIQUE, { synchronize: false })` sehingga `pnpm mg` tidak mencoba menghapusnya. 23505 dengan `constraint` itu dipetakan service ke **409 `categoryNameTaken`** (`attr: 'name'`); 23505 lain diteruskan ke filter global.
+
+### 7.4 `accounts` (F04, D-13, D-15, S1-BE-6)
+Migrasi `src/database/migrations/1797835323549-CreateAccounts.ts`. Entitas `Account` (`src/modules/accounts/entities/account.entity.ts`) `extends UserOwnedEntity` (§3.1). Endpoint: §8.2.
+
+| Kolom | Tipe | Aturan |
+| --- | --- | --- |
+| `id`, `createdAt`, `updatedAt`, `deletedAt`, `createdBy`, `updatedBy`, `deletedBy` | | warisan `BaseEntity` (`deletedAt` tidak dipakai; S1 tanpa hapus) |
+| `userId` | uuid | FK `users(id)` `ON DELETE CASCADE`, indeks `IDX_…` (warisan `UserOwnedEntity`) |
+| `name` | varchar(50) | di-trim oleh DTO; unik per pengguna case-insensitive (lihat di bawah) |
+| `type` | varchar(16) | `CHECK CHK_accounts_type`: `cash`/`bank`/`ewallet` (`AccountType`) |
+| `icon` | varchar(32) | `CHECK CHK_accounts_icon_pattern` (`~ '^[a-z0-9-]{1,32}$'`, `ACCOUNT_ICON_PATTERN`) |
+| `openingBalance` | bigint | `bigintTransformer` (D-13), `CHECK CHK_accounts_opening_balance` (`>= 0`) |
+| `archivedAt` | timestamptz null | `null` = aktif |
+
+- **Nama unik (A-2):** `CREATE UNIQUE INDEX "UQ_accounts_userId_lower_name" ON accounts ("userId", lower("name"))`. Indeks ini mencakup akun yang diarsip. Karena berupa indeks ekspresi, indeks ditulis manual di migrasi, dan entitas memakai `@Index(ACCOUNTS_USER_NAME_UNIQUE, { synchronize: false })` supaya `pnpm mg` tidak men-drop-nya. `AccountsService` memetakan 23505 dengan `constraint === ACCOUNTS_USER_NAME_UNIQUE` (`QueryFailedError.constraint`) ke **409 `accountNameTaken`** (`attr: 'name'`). 23505 lain diteruskan apa adanya. Pemetaan berbasis constraint ini bebas race; tidak ada pre-check.
+- **`balance`** di `ResponseAccountDto` = `openingBalance` (`@Transform`) karena transaksi belum ada di Sprint 1. **S2 wajib menggantinya** dengan rumus F04-4 (saldo awal + pemasukan − pengeluaran ± transfer).
+- `openingBalance` boleh di-PATCH di S1 (A-5). S2 memutuskan apakah nilainya dikunci setelah ada transaksi.
+
+### 7.5 Utilitas uji
 `test/utils/factories.ts`: `createUser(ds, overrides?)` menyimpan `User` dengan email/username acak unik. Default `passwordHash` = `UNUSABLE_PASSWORD_HASH` (bukan hash argon2, login selalu gagal); uji login wajib mengisi `passwordHash` hasil hash sendiri. Dipakai bersama `createTestApp` (§4.4): `createUser(app.get(DataSource), …)`.
+
+## 8. Modul fitur
+Semua modul fitur G2 **belum** terdaftar di `AppModule` (dikerjakan S1-BE-8); e2e masing-masing memakai `createTestApp({ imports: [XModule] })`. Semua rute memakai `@UseGuards(JwtAuthGuard)` dan `@CurrentUser('id')`; `userId` tidak pernah diambil dari body.
+
+### 8.1 Profil `GET/PATCH /me` (F01-4, D-06, D-25, S1-BE-7)
+Modul `src/modules/users/` (`UsersModule`; mengekspor `UsersService` dan `UsersRepository`).
+
+- **`MeController`** (`@Controller('me')`, `JwtAuthGuard` di level controller): tanpa `:id`, `userId` hanya dari `@CurrentUser('id')`.
+  - `GET /me` → 200 `{ data: UserDto }` (`ResponseUserDto`, `excludeExtraneousValues`; `passwordHash` tidak pernah keluar).
+  - `PATCH /me` body `UpdateUserDto` `{ name?, username?, timezone?, periodStartDay? }` → 200 `{ data: UserDto }`.
+- **Validasi `UpdateUserDto`** (kode error = constraint pertama per field):
+
+  | Field | Aturan | Kode |
+  | --- | --- | --- |
+  | `name` | trim, string 1–100 | `isString`, `minLength`, `maxLength` |
+  | `username` | `@IsUsername()` (trim + lowercase, `^[a-z0-9_.]{3,30}$`) | `isString`, `matches` |
+  | `timezone` | `@IsTimeZone()` | `isTimeZone` (juga untuk non-string) |
+  | `periodStartDay` | int 1–31 | `isInt`, `min`, `max` |
+
+  Semua field opsional, tetapi `null` **ditolak** (pakai `@ValidateIf(v !== undefined)`, bukan `@IsOptional()`, karena kolom profil NOT NULL). Properti lain (`email`, `id`, `passwordHash`, …) → 400 `whitelistValidation`; email tidak bisa diubah di Sprint 1.
+- **`@IsTimeZone()`** (`src/modules/users/validators/is-time-zone.validator.ts`): valid bila `new Intl.DateTimeFormat('en', { timeZone })` tidak melempar (sama dengan engine `toLocalDate`). Offset tetap (`+07:00`, `-05:00`) **ditolak** walau diterima `Intl`, karena bukan nama IANA (D-06). Nilai disimpan apa adanya (tidak dikanonikkan).
+- **`UsersService`**:
+  - `findProfileOrFail(userId)`: user tidak ada (token masih berlaku setelah akun dihapus, D-20) → **401 `tokenInvalid`**, bukan 404, supaya klien jatuh ke alur refresh → keluar.
+  - `updateProfile(userId, dto)`: hanya field yang nilainya **berbeda** dari DB yang ditulis (`UPDATE … SET <changes>, updatedBy = userId`), lalu dibaca ulang. Tidak ada perubahan (termasuk mengirim username sendiri dalam kapitalisasi apa pun) → tanpa `UPDATE`, `updatedAt` tetap, 200.
+  - Username bentrok dengan pengguna lain → 409 `{ code: 'usernameTaken', attr: 'username' }`. Ditegakkan oleh `UQ_users_username` (23505 + `constraint`), bukan cek awal, jadi aman terhadap race; case-insensitive karena username tersimpan lowercase.
+- **D-06 "ganti zona waktu berlaku besok"** belum diterapkan di S1 (belum ada snapshot); S1 hanya menyimpan nilai. Perubahan `periodStartDay` di tengah periode: A-6 (S2).
+
+### 8.2 Akun / dompet (F04, S1-BE-6)
+`AccountsModule` (`src/modules/accounts/`) mengekspor `AccountsService`. Model data: §7.4.
+
+| Rute | Catatan |
+| --- | --- |
+| `GET /accounts` | `FilteringAccountDto` = `QueryParameterDto` tanpa `search`/`withDeleted`/`onlyDeleted` (dikirim → 400 `whitelistValidation`) + `status=active\|archived\|all` (default `active`, di luar itu 400 `isIn`). `active` → `archivedAt IS NULL`, `archived` → `IS NOT NULL`. `orderBy`: `createdAt`, `name`. |
+| `POST /accounts` | `{ name, type, icon, openingBalance }`, semuanya wajib → 201 |
+| `GET /accounts/:id` | 404 `notFound` bila tidak ada atau milik pengguna lain (D-15) |
+| `PATCH /accounts/:id` | Semua field opsional + `archived?: boolean`. `archived: true` → `archivedAt = COALESCE("archivedAt", now())` (waktu arsip pertama dipertahankan, idempoten); `false` → `null`. Body kosong → 200 tanpa perubahan. |
+| `DELETE` | **Tidak ada** di S1 (K-3). Ditunda S2 bersama 409 untuk akun bertransaksi. |
+
+Validasi (`dto/account-field.decorators.ts`, dipakai create dan update; error pertama yang dikirim mengikuti urutan berikut):
+- `name`: trim → `isNotEmpty` → `isString` → `maxLength` (50).
+- `type`: `isNotEmpty` → `isIn`.
+- `icon`: `isNotEmpty` → `isString` → `matches`.
+- `openingBalance`: `isNotEmpty` → `isInt` → `min` (0) → `max` (`MAX_SAFE_INTEGER`). String angka (`"100"`) ditolak `isInt`.
+- PATCH memakai `IsOmittable()` (`ValidateIf(v !== undefined)`), bukan `PartialType`/`@IsOptional()`, karena `@IsOptional()` meloloskan `null` sampai ke kolom NOT NULL (500). Pada PATCH, `null` → 400 (`isNotEmpty`, atau `isBoolean` untuk `archived`).
+
+E2E: `test/accounts.e2e-spec.ts`.
+
+### 8.3 Kategori (F06, S1-BE-5)
+`CategoriesModule` (`src/modules/categories/`). Model data: §7.3.
+
+- **Endpoint** (§2.3 #11–#12 breakdown):
+  - `GET /categories`: `status=active|archived|all` (default `active`, berdasarkan `archivedAt`), `kind=flexible|fixed` (opsional), `page/limit/isPaginate/orderBy` (`createdAt`, `name`). Nilai di luar daftar → 400 `isIn`.
+  - `POST /categories` `{ name, kind, monthlyLimit? }` → 201. `monthlyLimit` tidak dikirim/`null` → `null`.
+  - `GET /categories/:id`, `PATCH /categories/:id` `{ name?, kind?, monthlyLimit?: number|null, archived?: boolean }`. Hanya field yang dikirim yang diubah. `name`/`kind`/`archived` bernilai `null` ditolak (400), `monthlyLimit: null` menghapus jatah. Milik pengguna lain / tidak ada → 404 `notFound`.
+  - **Tidak ada `DELETE`** (PRD hanya mengatur arsip); rute DELETE hasil generator dihapus.
+- **Arsip idempoten:** `archived: true` → `archivedAt = COALESCE("archivedAt", now())` dalam satu `UPDATE` (arsip ulang mempertahankan waktu arsip pertama); `archived: false` → `null`.
+- **Validasi:** `name` string 1–50 setelah trim (`isString`/`minLength`/`maxLength`), `kind` `isIn`, `monthlyLimit` `isInt`, `min` 1, `max` `Number.MAX_SAFE_INTEGER` (mencegah `RangeError` transformer → 500). Properti lain (`userId`, `archivedAt`, `id`) → 400 `whitelistValidation`.
+- **`CategoriesService.seedDefaults(userId, manager: EntityManager)`** (diekspor `CategoriesModule`, dipakai provisioning S1-BE-8): satu `INSERT` multi-baris di transaksi pemanggil, `monthlyLimit` null. Daftar `DEFAULT_CATEGORIES` (D-23):
+  - Fleksibel: Makan, Transport, Belanja harian, Hiburan, Kesehatan, Lainnya.
+  - Tetap: Sewa, Listrik, Internet, Cicilan, Langganan.
+  Tidak idempoten: dipanggil sekali per pengguna; panggilan ulang gagal 23505 (bentrok nama).
+- Validasi Σ jatah ≤ F belum ada (S2).
+- **Uji:** `src/modules/categories/categories.service.spec.ts` (seed D-23, pemetaan 409), `test/categories.e2e-spec.ts` (IDOR GET/PATCH → 404, `userId` di body → 400, arsip/buka arsip idempoten, filter `status`/`kind`, 409 beda kapitalisasi, validasi, paginasi).
