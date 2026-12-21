@@ -21,10 +21,11 @@ src/
                  # AuthModule: register/login/refresh/logout, session/, password/, security/ (S1-BE-4, §5)
     users/       # entities/user.entity.ts, UsersModule, MeController (GET/PATCH/DELETE /me), validators/is-time-zone.validator.ts
     categories/  # F06 kategori: CRUD tanpa DELETE, arsip via PATCH, seedDefaults (S1-BE-5)
-    accounts/    # F04 akun/dompet: CRUD tanpa DELETE, arsip via PATCH (S1-BE-6)
-    transactions/ # F05 entitas Transaction + enum (S2-BE-2, §7.7); service/endpoint menyusul di S2-BE-4
+    accounts/    # F04 akun/dompet: CRUD, arsip via PATCH (S1-BE-6); saldo F04-4 dan DELETE /accounts/:id (S2-BE-6, §8.2)
+    transactions/ # F05: entitas + enum (S2-BE-2, §7.7); TransactionWriter dan flexibleSpent (S2-BE-4, §8.4); tanpa controller
     sync/        # entitas SyncReceipt (S2-BE-2, §7.8); modul dan endpoint menyusul di S2-BE-5
-    budgets/, goals/  # entitas perencanaan (S2-BE-3, §7.9 s.d. §7.11)
+    budgets/     # entitas perencanaan (S2-BE-3, §7.9 s.d. §7.10); GET/PUT /budgets/current (S2-BE-7, §8.5)
+    goals/       # entitas Goal (S2-BE-3, §7.11); service dan endpoint menyusul di S2-BE-8
   shared/
     budget-engine/  # engine batas harian (kanonik, D-07)
 scripts/
@@ -253,9 +254,9 @@ Target desain: DECISIONS D-18, D-19, D-20, D-12 (`refresh_tokens`), D-25. Fondas
 - **Pemetaan bentrok unik:** di Postgres, 23505 membatalkan transaksi, jadi `QueryFailedError` ditangkap **di luar** transaksi lalu dipetakan lewat `driverError.constraint`: `UQ_users_email` → 409 `emailTaken`, `UQ_users_username` → 409 `usernameTaken`. Constraint lain (mis. bentrok nama kategori saat seed) diteruskan apa adanya sebagai 500, tidak disamarkan sebagai bentrok email/username.
 - **Dua lapis pertahanan:** `AuthService.register` mengecek bentrok lebih dulu (supaya email **dan** username yang sama-sama bentrok dilaporkan bersamaan); pelanggaran unik dari race lolos ke constraint DB dan dipetakan di atas. Dua register serentak dengan email sama → tepat satu 201 dan satu 409 `emailTaken`; transaksi yang kalah rollback, sehingga kategorinya tidak ada.
 - **Kontrak untuk pemanggil lain:** `provision` tidak menormalisasi dan tidak me-hash; pemanggil wajib mengirim `email`/`username` ternormalisasi (CHECK DB menolak yang tidak) dan `passwordHash` argon2id.
-- **Registrasi modul:** `AppModule` mengimpor `AuthCoreModule`, `AuthModule`, `UsersModule`, `AccountsModule`, `CategoriesModule`. Ini registrasi modul terakhir Sprint 1.
+- **Registrasi modul:** `AppModule` mengimpor `AuthCoreModule`, `AuthModule`, `UsersModule`, `AccountsModule`, `CategoriesModule`. Ini registrasi modul terakhir Sprint 1. Sprint 2 G2 (S2-BE-4) menambah `TransactionsModule` dan `BudgetsModule`; G3 (S2-BE-5) menambah `SyncModule`, `GoalsModule`, dan `AllocationsModule`.
 - **Uji:** unit `user-provisioning.service.spec.ts`; e2e `test/auth.e2e-spec.ts` (register → 11 kategori milik pengguna itu saja; username bentrok tidak menambah baris user/kategori/token; `seedDefaults` dipaksa gagal → rollback penuh dan 500; dua register serentak) dan `test/app.e2e-spec.ts` (smoke lewat `AppModule` asli).
-- **Smoke `AppModule`:** `typeOrmConfig()` asli memuat entitas/migrasi dari `dist` dan DB dev, sehingga `jest.mock('src/database/database')` menggantinya dengan `testTypeOrmOptions` (DB uji, entitas/migrasi dari `src`). Selebihnya `AppModule`, provider global, dan `configureApp` asli. Tes memeriksa 11 rute terlindungi (termasuk `DELETE /me`) → 401 `notAuthenticated` (bukan 404 bila modul tidak terdaftar), rute `/auth/*` aktif, rute tak dikenal 404, dan alur register → `/me` → 11 kategori.
+- **Smoke `AppModule`:** `typeOrmConfig()` asli memuat entitas/migrasi dari `dist` dan DB dev, sehingga `jest.mock('src/database/database')` menggantinya dengan `testTypeOrmOptions` (DB uji, entitas/migrasi dari `src`). Selebihnya `AppModule`, provider global, dan `configureApp` asli. Tes memeriksa 14 rute terlindungi (termasuk `DELETE /me`, `DELETE /accounts/:id`, dan `GET/PUT /budgets/current` dari S2) → 401 `notAuthenticated` (bukan 404 bila modul tidak terdaftar), rute `/auth/*` aktif, rute tak dikenal 404, dan alur register → `/me` → 11 kategori → akun → anggaran (`GET` null, `PUT` mengisi P).
 
 ### 5.9 Hapus akun `DELETE /me` (F01-5, D-20, D-25, S1-BE-9)
 `MeController.deleteMe` → `UsersService.deleteAccount(userId, password)`. `UsersModule` mengimpor `AuthModule` untuk `PasswordService`, `SessionService.clear`, dan opsi throttler `AuthThrottle()`.
@@ -392,7 +393,7 @@ Migrasi `src/database/migrations/1797835323549-CreateAccounts.ts`. Entitas `Acco
 
 | Kolom | Tipe | Aturan |
 | --- | --- | --- |
-| `id`, `createdAt`, `updatedAt`, `deletedAt`, `createdBy`, `updatedBy`, `deletedBy` | | warisan `BaseEntity` (`deletedAt` tidak dipakai; S1 tanpa hapus) |
+| `id`, `createdAt`, `updatedAt`, `deletedAt`, `createdBy`, `updatedBy`, `deletedBy` | | warisan `BaseEntity` (`deletedAt` tidak dipakai; `DELETE /accounts/:id` adalah hard delete, §8.2) |
 | `userId` | uuid | FK `users(id)` `ON DELETE CASCADE`, indeks `IDX_…` (warisan `UserOwnedEntity`) |
 | `name` | varchar(50) | di-trim oleh DTO; unik per pengguna case-insensitive (lihat di bawah) |
 | `type` | varchar(16) | `CHECK CHK_accounts_type`: `cash`/`bank`/`ewallet` (`AccountType`) |
@@ -401,8 +402,8 @@ Migrasi `src/database/migrations/1797835323549-CreateAccounts.ts`. Entitas `Acco
 | `archivedAt` | timestamptz null | `null` = aktif |
 
 - **Nama unik (A-2):** `CREATE UNIQUE INDEX "UQ_accounts_userId_lower_name" ON accounts ("userId", lower("name"))`. Indeks ini mencakup akun yang diarsip. Karena berupa indeks ekspresi, indeks ditulis manual di migrasi, dan entitas memakai `@Index(ACCOUNTS_USER_NAME_UNIQUE, { synchronize: false })` supaya `pnpm mg` tidak men-drop-nya. `AccountsService` memetakan 23505 dengan `constraint === ACCOUNTS_USER_NAME_UNIQUE` (`QueryFailedError.constraint`) ke **409 `accountNameTaken`** (`attr: 'name'`). 23505 lain diteruskan apa adanya. Pemetaan berbasis constraint ini bebas race; tidak ada pre-check.
-- **`balance`** di `ResponseAccountDto` = `openingBalance` (`@Transform`) karena transaksi belum ada di Sprint 1. **S2 wajib menggantinya** dengan rumus F04-4 (saldo awal + pemasukan − pengeluaran ± transfer).
-- `openingBalance` boleh di-PATCH di S1 (A-5). S2 memutuskan apakah nilainya dikunci setelah ada transaksi.
+- **`balance`** di `ResponseAccountDto` dihitung service dengan rumus F04-4 (saldo awal + pemasukan − pengeluaran ± transfer); lihat §8.2 "Saldo". (Sprint 1: sama dengan `openingBalance`.)
+- `openingBalance` boleh di-PATCH walau akun sudah bertransaksi (A-5, K-9 a, D-34): saldo bergeser sebesar selisihnya dan transaksi lama tidak disentuh.
 
 ### 7.5 Utilitas uji
 `test/utils/factories.ts` (beku sejak G1 S2):
@@ -424,7 +425,7 @@ Seluruh FK `userId → users(id)` di bawah ini `ON DELETE CASCADE` (diverifikasi
 | `transactions` | 2 | `userId` | `ON DELETE CASCADE` (FK ke `accounts`/`categories` = `NO ACTION`, D-30) | ya, termasuk tombstone |
 | `sync_receipts` | 2 | `userId` (+ `transactionId` → `transactions` `CASCADE`) | `ON DELETE CASCADE` | ya |
 | `budgets` | 2 | `userId` | `ON DELETE CASCADE` | ya |
-| `budget_fixed_items`, `category_allocations` | 2 | `userId` (+ `budgetId` → `budgets` `CASCADE`; `categoryId` → `categories` `NO ACTION`) | `ON DELETE CASCADE` | ya |
+| `budget_fixed_items`, `category_allocations` | 2 | `userId` (+ `(budgetId, userId)` → `budgets(id, userId)` `CASCADE`; `categoryId` → `categories` `NO ACTION`) | `ON DELETE CASCADE` | ya |
 | `goals` | 2 | `userId` | `ON DELETE CASCADE` | ya |
 | `daily_snapshots`, `notification_settings`, push subscription (rencana S3–S4) | 3+ | `userId` | **wajib** `ON DELETE CASCADE` | wajib ya |
 
@@ -433,7 +434,7 @@ Seluruh FK `userId → users(id)` di bawah ini `ON DELETE CASCADE` (diverifikasi
 Tabel tanpa `userId` yang berisi data pengguna tidak boleh ada; tabel referensi global (tanpa data pribadi) dikecualikan.
 
 ### 7.7 `transactions` (F05, D-09, D-10, D-13, D-15, D-27..D-30, S2-BE-2)
-Migrasi `src/database/migrations/1797843576326-CreateTransactions.ts` (juga membuat `sync_receipts` dan sequence). Entitas `Transaction` (`src/modules/transactions/entities/transaction.entity.ts`) `extends UserOwnedEntity`; enum di `src/modules/transactions/enums/`. Endpoint dan service: S2-BE-4/5 (belum ada di G1).
+Migrasi `src/database/migrations/1797843576326-CreateTransactions.ts` (juga membuat `sync_receipts` dan sequence). Entitas `Transaction` (`src/modules/transactions/entities/transaction.entity.ts`) `extends UserOwnedEntity`; enum di `src/modules/transactions/enums/`. Penulis: `TransactionWriter` (§8.4, S2-BE-4); endpoint sinkron: S2-BE-5.
 
 | Kolom | Tipe | Aturan |
 | --- | --- | --- |
@@ -494,18 +495,20 @@ Migrasi `src/database/migrations/1797843548122-CreatePlanning.ts` (bergantung ha
 | `fixedTotal` | `bigint` default 0 | T = Σ `budget_fixed_items.amount` (disimpan ulang oleh service). CHECK `>= 0` |
 | `savingsTarget` | `bigint` default 0 | S terkunci per periode (K-6, D-31). CHECK `>= 0` |
 
-Unik `UQ_budgets_user_period (userId, periodStart)`, dipakai `ON CONFLICT DO NOTHING` saat salin periode.
+Unik `UQ_budgets_user_period (userId, periodStart)`, dipakai `ON CONFLICT DO NOTHING` saat salin periode, dan `UQ_budgets_id_user (id, userId)`, target FK komposit anak (§7.10).
 
 ### 7.10 `budget_fixed_items` dan `category_allocations` (D-08, D-11, S2-BE-3)
-- `budget_fixed_items`: `budgetId` FK `CASCADE`; `name varchar(50)`; `amount bigint` CHECK `>= 1`; `categoryId` FK **NO ACTION** (null); `dueDay smallint` null CHECK `BETWEEN 1 AND 31`. Kategori `fixed` ditegakkan service (A-26), bukan DB.
-- `category_allocations`: `budgetId` FK `CASCADE` (menggantikan `period_start` pada D-11); `categoryId` FK **NO ACTION**; `amount bigint` CHECK `>= 1`. Unik `UQ_category_allocations_budget_category (budgetId, categoryId)`. Tidak ada baris untuk "tanpa jatah". Kategori `flexible` dan Σ jatah ≤ F ditegakkan service (BE-9).
+- `budget_fixed_items`: `(budgetId, userId)` FK komposit `CASCADE` ke `budgets(id, userId)`; `name varchar(50)`; `amount bigint` CHECK `>= 1`; `categoryId` FK **NO ACTION** (null); `dueDay smallint` null CHECK `BETWEEN 1 AND 31`. Kategori `fixed` ditegakkan service (A-26), bukan DB.
+- `category_allocations`: `(budgetId, userId)` FK komposit `CASCADE` ke `budgets(id, userId)` (menggantikan `period_start` pada D-11); `categoryId` FK **NO ACTION**; `amount bigint` CHECK `>= 1`. Unik `UQ_category_allocations_budget_category (budgetId, categoryId)`. Tidak ada baris untuk "tanpa jatah". Kategori `flexible` dan Σ jatah ≤ F ditegakkan service (BE-9).
+- **FK komposit isolasi pengguna** (defense-in-depth D-15): DB menolak (23503) anak yang `userId`-nya berbeda dari pemilik anggaran, juga lewat `UPDATE`. FK `userId → users` tetap ada, jadi `DELETE users` tetap menghapus semuanya. Service tetap mengisi `userId` anak dari anggaran yang sudah diverifikasi milik pengguna (lapisan pertama).
+- `categoryId` tetap FK tunggal `NO ACTION`: DB **tidak** memastikan kategori itu milik pengguna yang sama; service wajib memeriksa `id + userId` (BE-7, BE-9).
 - `NO ACTION` pada `categoryId` diperiksa di akhir statement, jadi `DELETE users` yang menghapus kategori dan jatahnya sekaligus tetap lolos; menghapus kategori sendirian yang masih dirujuk → 23503.
-- `userId` pada anak tidak dipaksa sama dengan `budgets.userId` oleh DB; service wajib mengisinya dari anggaran yang sudah diverifikasi milik pengguna.
 
 ### 7.11 `goals` (D-03, D-12, S2-BE-3)
-`type varchar(16)` CHECK `IN ('savings','spending_cap')`; `name varchar(50)`; `targetAmount bigint` CHECK `>= 1`; `savedAmount bigint` default 0 CHECK `>= 0`; `deadline date` null; `isPrimary boolean` default false; `archivedAt timestamptz` null (arsip, bukan soft delete).
+`type varchar(16)` CHECK `IN ('savings','spending_cap')`; `name varchar(50)`; `targetAmount bigint` CHECK `>= 1`; `savedAmount bigint` default 0 CHECK `>= 0`; `startSavedAmount bigint` default 0 CHECK `>= 0` (A-19); `deadline date` null; `isPrimary boolean` default false; `archivedAt timestamptz` null (arsip, bukan soft delete).
+- `startSavedAmount` = `savedAmount` saat target dibuat; setoran = `savedAmount − startSavedAmount` (dasar laju `estimatedDate`, A-19). Sengaja **tanpa** CHECK `<= savedAmount`: pengguna boleh mengoreksi `savedAmount` turun, dan CHECK itu akan menggagalkan PATCH yang sah (23514). Service BE-8 mengisinya saat target dibuat dan memutuskan perlakuan saat `savedAmount` dikoreksi turun di bawahnya (mis. jepit `startSavedAmount`).
 - `CHK_goals_savings_deadline`: savings ⇒ `deadline` wajib.
-- `CHK_goals_cap_shape`: spending_cap ⇒ `deadline IS NULL` dan `savedAmount = 0`.
+- `CHK_goals_cap_shape`: spending_cap ⇒ `deadline IS NULL`, `savedAmount = 0`, dan `startSavedAmount = 0`.
 - Indeks unik parsial `UQ_goals_user_primary ON goals (userId) WHERE "isPrimary" AND "archivedAt" IS NULL` (dibuat manual di migrasi; entitas memakai `synchronize: false`) menjamin paling banyak satu target utama aktif. Mengganti utama = turunkan yang lama lalu naikkan yang baru dalam satu transaksi (urutan itu, kalau tidak 23505).
 - Maks 3 target aktif dan "tepat satu utama bila ada target aktif" ditegakkan service BE-8, bukan DB.
 
@@ -536,16 +539,16 @@ Modul `src/modules/users/` (`UsersModule`; mengekspor `UsersService` dan `UsersR
   - Username bentrok dengan pengguna lain → 409 `{ code: 'usernameTaken', attr: 'username' }`. Ditegakkan oleh `UQ_users_username` (23505 + `constraint`), bukan cek awal, jadi aman terhadap race; case-insensitive karena username tersimpan lowercase.
 - **D-06 "ganti zona waktu berlaku besok"** belum diterapkan di S1 (belum ada snapshot); S1 hanya menyimpan nilai. Perubahan `periodStartDay` di tengah periode: A-6 (S2).
 
-### 8.2 Akun / dompet (F04, S1-BE-6)
+### 8.2 Akun / dompet (F04, S1-BE-6, S2-BE-6)
 `AccountsModule` (`src/modules/accounts/`) mengekspor `AccountsService`. Model data: §7.4.
 
 | Rute | Catatan |
 | --- | --- |
 | `GET /accounts` | `FilteringAccountDto` = `QueryParameterDto` tanpa `search`/`withDeleted`/`onlyDeleted` (dikirim → 400 `whitelistValidation`) + `status=active\|archived\|all` (default `active`, di luar itu 400 `isIn`). `active` → `archivedAt IS NULL`, `archived` → `IS NOT NULL`. `orderBy`: `createdAt`, `name`. |
 | `POST /accounts` | `{ name, type, icon, openingBalance }`, semuanya wajib → 201 |
-| `GET /accounts/:id` | 404 `notFound` bila tidak ada atau milik pengguna lain (D-15) |
-| `PATCH /accounts/:id` | Semua field opsional + `archived?: boolean`. `archived: true` → `archivedAt = COALESCE("archivedAt", now())` (waktu arsip pertama dipertahankan, idempoten); `false` → `null`. Body kosong → 200 tanpa perubahan. |
-| `DELETE` | **Tidak ada** di S1 (K-3). Ditunda S2 bersama 409 untuk akun bertransaksi. |
+| `GET /accounts/:id` | 404 `notFound` bila tidak ada atau milik pengguna lain (D-15). `balance` = rumus F04-4 (lihat "Saldo"). |
+| `PATCH /accounts/:id` | Semua field opsional + `archived?: boolean`. `archived: true` → `archivedAt = COALESCE("archivedAt", now())` (waktu arsip pertama dipertahankan, idempoten); `false` → `null`. Body kosong → 200 tanpa perubahan. `openingBalance` tetap boleh diubah walau akun sudah bertransaksi (K-9 a): saldo bergeser sebesar selisihnya, transaksi lama tidak disentuh. Respons memuat `balance` terbaru. |
+| `DELETE /accounts/:id` | **204** tanpa body (hard delete). 404 `notFound` (tidak ada / milik pengguna lain / sudah dihapus). **409 `accountHasTransactions`** (`attr: id`) bila ada baris `transactions` milik pengguna dengan `accountId` **atau** `toAccountId` = akun ini, **termasuk tombstone** (`deletedAt` terisi, D-30). Jalan keluar bagi pengguna: arsipkan lewat `PATCH { archived: true }`. |
 
 Validasi (`dto/account-field.decorators.ts`, dipakai create dan update; error pertama yang dikirim mengikuti urutan berikut):
 - `name`: trim → `isNotEmpty` → `isString` → `maxLength` (50).
@@ -554,7 +557,29 @@ Validasi (`dto/account-field.decorators.ts`, dipakai create dan update; error pe
 - `openingBalance`: `isNotEmpty` → `isInt` → `min` (0) → `max` (`MAX_SAFE_INTEGER`). String angka (`"100"`) ditolak `isInt`.
 - PATCH memakai `IsOmittable()` (`ValidateIf(v !== undefined)`), bukan `PartialType`/`@IsOptional()`, karena `@IsOptional()` meloloskan `null` sampai ke kolom NOT NULL (500). Pada PATCH, `null` → 400 (`isNotEmpty`, atau `isBoolean` untuk `archived`).
 
-E2E: `test/accounts.e2e-spec.ts`.
+**Saldo (F04-4, S2-BE-6).** `ResponseAccountDto.balance` bukan lagi `@Transform(openingBalance)`. `AccountsService` menghitungnya dan memasangnya ke entitas (`AccountWithBalance`) sebelum `plainToInstance`:
+
+```
+balance = openingBalance + Σ income − Σ expense − Σ transfer(asal) + Σ transfer(tujuan)
+```
+
+- Hanya transaksi `deletedAt IS NULL`; tombstone tidak dihitung. Penyesuaian saldo (`source = adjustment`, D-10) bertipe income/expense sehingga ikut terhitung tanpa cabang khusus.
+- Satu query agregat untuk seluruh ID akun pada halaman (list, detail, create, update), tanpa N+1: `AccountsRepository.sumMovements(userId, accountIds)` = dua `SELECT ... GROUP BY` di-`UNION ALL` (cabang `accountId` dan cabang transfer `toAccountId`, masing-masing memakai indeks `IDX_transactions_accountId` / `IDX_transactions_toAccountId`) lalu dijumlahkan per akun. Query difilter `userId` (D-15). Akun tanpa transaksi → `balance = openingBalance`.
+- Penjumlahan memakai `bigint` JS, lalu diperiksa `Number.isSafeInteger` (D-13). Di luar rentang → `RangeError` (500), bukan pembulatan diam-diam. Saldo boleh negatif (pengeluaran melebihi saldo awal).
+- `orderBy=balance` tetap ditolak (400 `isIn`): saldo bukan kolom.
+- Tabel kasus untuk spec paritas FE (FE-2): awal 100.000; income 50.000; expense 20.000; transfer keluar 10.000; transfer masuk 5.000; penyesuaian income 3.000; penyesuaian expense 1.000; tombstone (expense/income/transfer masuk/transfer keluar) diabaikan → **127.000**; akun lawan transfer (awal 0): +10.000 − 5.000 = **5.000**.
+
+**Hapus akun (F04-5, D-16, B4).** `AccountsService.remove(userId, id)`, dalam satu transaksi DB:
+1. `lockUserWrites(manager, userId)` (advisory lock per pengguna, sama dengan penulis transaksi/sinkron) supaya DELETE tidak menyalip batch sinkron pengguna yang sama.
+2. Akun harus ada, milik `userId`, `deletedAt IS NULL`; selain itu 404.
+3. `EXISTS` pada `transactions` (`accountId = id OR toAccountId = id`, semua baris termasuk tombstone) → 409 `accountHasTransactions`.
+4. `DELETE FROM accounts WHERE id AND userId`.
+
+Penulis yang tidak mengambil kunci (atau transaksi yang belum commit) tetap tertahan FK `NO ACTION`: `QueryFailedError` 23503 dipetakan **per nama constraint** (`FK_transactions_accountId`, `FK_transactions_toAccountId`) ke 409 `accountHasTransactions` yang sama. 23503 dengan constraint lain (mis. `FK_transactions_categoryId`) diteruskan apa adanya (filter global hanya memetakan FK `userId`). Dibuktikan e2e: insert transaksi yang belum commit menahan DELETE; setelah commit hasilnya 409.
+
+Kontrak (§3.3 #20): bentuk `AccountDto` tidak berubah; `balance` kini mengikuti F04-4. `DELETE /accounts/:id`: 204 / 404 `notFound` / 409 `accountHasTransactions` (`attr: "id"`, `type: "conflictError"`).
+
+E2E: `test/accounts.e2e-spec.ts` (saldo, DELETE, IDOR, balapan FK). Unit: `accounts.service.spec.ts` (agregat satu kali per halaman, rentang safe integer, urutan kunci → cek → hapus, pemetaan 23503 per constraint).
 
 ### 8.3 Kategori (F06, S1-BE-5)
 `CategoriesModule` (`src/modules/categories/`). Model data: §7.3.
@@ -572,6 +597,86 @@ E2E: `test/accounts.e2e-spec.ts`.
   Tidak idempoten: dipanggil sekali per pengguna; panggilan ulang gagal 23505 (bentrok nama).
 - Validasi Σ jatah ≤ F belum ada (S2).
 - **Uji:** `src/modules/categories/categories.service.spec.ts` (seed D-23, pemetaan 409), `test/categories.e2e-spec.ts` (IDOR GET/PATCH → 404, `userId` di body → 400, arsip/buka arsip idempoten, filter `status`/`kind`, 409 beda kapitalisasi, validasi, paginasi).
+
+### 8.4 Transaksi inti: `TransactionWriter` dan `flexibleSpent` (F05-5, F05-6, F04-3, F06-2, D-09, D-10, D-15, D-17, D-27, S2-BE-4)
+`TransactionsModule` (`src/modules/transactions/`) **tanpa controller**: semua tulis transaksi lewat `POST /sync/transactions` (K-11, D-36; dipasang S2-BE-5). Mengekspor `TransactionWriter` dan `TransactionsService`. Model data: §7.7.
+
+**`TransactionWriter.apply(manager, userId, operation) → { status, transaction, errors }`** (`transaction-writer.service.ts`)
+- **Kontrak pemanggil:** sudah di dalam transaksi DB dan memegang `lockUserWrites(manager, userId)` (§3.4). Kunci itu yang membuat cek-lalu-tulis bebas balapan per pengguna dan urutan commit = urutan `syncSeq`. Writer tidak mengurus `sync_receipts` ataupun `duplicate` (itu lapisan S2-BE-5).
+- `operation` bertipe `unknown` (JSON mentah dari body sinkron; tipe kontrak: `SyncOperation` di `interfaces/sync-operation.interface.ts`). Operasi yang salah **tidak pernah melempar**, hasilnya `rejected` + `errors[{code, detail, attr}]` (bukan 400). Pengecualian satu-satunya: pengguna sudah tidak ada (token akun terhapus, D-20) → 401 `tokenInvalid`; galat DB tak terduga diteruskan.
+- `status` ∈ `created`, `updated`, `deleted`, `conflict`, `rejected`. `transaction` = baris server terkini termasuk tombstone, atau `null` bila tidak ada baris milik pengguna ini. `rejected` karena `data` tidak valid pada update mengembalikan baris server yang ada; `idConflict`, `notFound`, dan penolakan create tidak mengembalikan baris.
+
+| Operasi | Kondisi | Hasil |
+| --- | --- | --- |
+| Create (`baseVersion: null`) | `id` belum ada | `INSERT` dengan `version = 1`, `syncSeq = nextval(...)`, `clientId` = clientId operasi → `created` |
+| | `id` milik pengguna ini | `conflict` + baris server (tidak menimpa), sebelum `data` divalidasi |
+| | `id` milik pengguna lain | `rejected` `idConflict` (`attr: id`), tanpa baris |
+| | `clientId` sudah dipakai transaksi lain | `rejected` `idConflict` (`attr: clientId`) |
+| Update (`baseVersion` int ≥ 1) | baris tidak ada **atau milik pengguna lain** | `rejected` `notFound` (keduanya identik, tanpa bocor) |
+| | sudah dihapus | `conflict` + tombstone (hapus menang) |
+| | `baseVersion ≠ version` | `conflict` + baris server (server menang) |
+| | lainnya | `data` = keadaan penuh, divalidasi, lalu `UPDATE … version = version + 1, syncSeq = nextval(...)` → `updated` |
+| Delete (`deleted: true`) | `baseVersion` diabaikan | baris milik pengguna, hidup → `deletedAt = now()`, `version + 1`, `syncSeq` baru → `deleted` |
+| | sudah tombstone | `deleted` idempoten (tanpa menaikkan `version`/`syncSeq`) |
+| | tidak ada / milik pengguna lain | `rejected` `notFound` |
+
+Urutan pemeriksaan (`validation.ts`, `transaction-rules.ts`): (1) amplop operasi (`clientId`/`id` UUID, `baseVersion` int ≥ 1 atau null, tepat satu dari `data` atau `deleted: true`; kode `isUuid`, `isInt`, `min`, `equals`, `isObject`, dan `operationInvalid`); (2) keberadaan/kepemilikan baris dan versi (tabel di atas); (3) `data` lewat `TransactionInputDto` dengan `validate()` per operasi (`whitelist` + `forbidNonWhitelisted`, satu error per field = constraint pertama), field wajib hadir (`toAccountId`, `categoryId`, `note` boleh `null`), `note` di-trim dan `''` → `null`; (4) kombinasi tipe dan `occurredOn`; (5) kepemilikan akun/kategori. Tahap 4 mengumpulkan semua error sebelum menolak.
+
+| Kode | Kapan |
+| --- | --- |
+| `categoryRequired` | pengeluaran manual tanpa kategori |
+| `categoryNotAllowed` | pemasukan atau transfer dengan kategori |
+| `transferInvalid` | transfer tanpa `toAccountId` atau `toAccountId = accountId`; `toAccountId` pada non-transfer |
+| `adjustmentInvalid` | `source = adjustment` bertipe transfer, atau dengan kategori/`toAccountId` |
+| `occurredOnInFuture` | `occurredOn` > hari ini pengguna + 1. "Hari ini" = `toLocalDate({ instant: now, timeZone: users.timezone })` (engine, D-06), jadi satu query `users` per create/update |
+| `accountNotFound` / `categoryNotFound` | `accountId`/`toAccountId`/`categoryId` bukan milik pengguna (query `id + userId`, sama untuk "tidak ada" dan "milik orang lain"). Akun/kategori yang diarsip **diterima** (A-16) |
+| `minDate`, `isDateString`, `matches`, `isInt`, `min`, `max`, `maxLength`, `isIn`, `whitelistValidation`, … | constraint DTO; `occurredOn` ≥ `2000-01-01` dan kalender valid, `occurredAt` ISO 8601 **ber-offset** (pola yang sama dengan engine), `amount` int 1..`MAX_SAFE_INTEGER` |
+
+Validasi kombinasi mencerminkan CHECK di §7.7, jadi pelanggaran selalu menjadi `rejected` yang jelas, bukan 23514/500.
+
+**Tulis.** Query builder, bukan `repository.update()` (tidak menaikkan versi; default `syncSeq` tidak berlaku pada `UPDATE`). Baca memakai `withDeleted`. Kolom sistem (`userId`, `version`, `syncSeq`, `clientId`, `id`) tidak pernah berasal dari `data`. INSERT dan UPDATE dibungkus `manager.transaction(...)` (savepoint) supaya galat DB yang ditangkap tidak membatalkan transaksi DB pemanggil:
+- 23503 pada `FK_transactions_accountId` / `FK_transactions_toAccountId` / `FK_transactions_categoryId` (akun/kategori hilang di antara pemeriksaan dan tulis, B4) → `rejected` `accountNotFound`/`categoryNotFound` (dipetakan per nama constraint; FK `userId` dibiarkan ke filter global → 401).
+- 23505 pada create (balapan `id` antarpengguna, yang tidak berbagi kunci, atau `clientId` ganda) → baris dibaca ulang: milik pengguna lain/tidak ada → `idConflict`, milik sendiri → `conflict`.
+
+**`TransactionsService.flexibleSpent(userId, { periodStart, today }, manager?) → { spentBeforeToday, spentToday }`** (`transactions.service.ts`, F06-2, BR-2)
+- Satu query `SUM … FILTER` atas `transactions JOIN categories`. Dihitung: `type = 'expense' AND source <> 'adjustment' AND deletedAt IS NULL AND categories.kind = 'flexible'`. `kind` yang **berlaku sekarang** dipakai untuk seluruh periode (A-17). Pemasukan, transfer, penyesuaian, kategori tetap, tombstone, dan pengguna lain tidak masuk.
+- `spentBeforeToday` (U_prev) = `occurredOn ∈ [periodStart, today − 1]`; `spentToday` (s) = `occurredOn = today`. Transaksi bertanggal setelah `today` (toleransi `+1`, A-22) belum dihitung; `today < periodStart` → keduanya 0. Hasil `SUM(bigint)` (numeric) dikonversi lewat `bigintTransformer.from` (menolak non-safe integer).
+- `manager` opsional supaya pemanggil di dalam transaksi DB membaca keadaan yang sama.
+
+**`ResponseTransactionDto`** (`dto/response-transaction.dto.ts`, `plainToInstance(..., { excludeExtraneousValues: true })`) = `TransactionDto` kontrak §3.2. Berbeda dengan entitas (`deletedAt` `@Exclude`), DTO ini menyertakan `deletedAt` karena tombstone harus sampai ke klien.
+
+**Uji:** unit `transaction-rules.spec.ts` (batas `occurredOn`, pemetaan 23503/23505 per constraint) dan `validation.spec.ts` (amplop, `note`, `occurredAt` ber-offset); e2e `test/transactions-writer.e2e-spec.ts` (setiap status, `version`/`syncSeq` naik, hapus menang, IDOR akun/kategori/`toAccountId`/`id`, `occurredOn` hari ini + 1 vs + 2 per zona waktu, kombinasi tipe, savepoint 23505/23503 dengan transaksi pemanggil tetap berjalan, `flexibleSpent` untuk kategori fleksibel/tetap/penyesuaian/transfer/income/tombstone/pengguna lain dan SUM di atas int32).
+
+### 8.5 Anggaran `GET/PUT /budgets/current` (F02, D-03, D-04, D-08, D-11, D-31, D-32, S2-BE-7)
+`BudgetsModule` (`src/modules/budgets/`, didaftarkan di `AppModule` oleh S2-BE-4). Modul tidak mengimpor `GoalsModule`: target utama dibaca langsung dari entitas `Goal`. Query berjalan lewat `EntityManager` (bukan repository modul), supaya BE-8/BE-9 memakai transaksi yang sama. Model data: §7.9, §7.10.
+
+| Rute | Perilaku |
+| --- | --- |
+| `GET /budgets/current` | `200 {data: BudgetDto \| null}`. `null` hanya bila pengguna belum pernah punya anggaran (tidak ada baris yang dibuat). Bila periode berjalan belum ada tetapi pernah ada anggaran, periode itu dibuat lazy dengan menyalin periode terakhir. |
+| `PUT /budgets/current` | Body `{ income?: number \| null, fixedItems?: FixedItemInput[] }`. Field yang tidak dikirim tidak berubah; `income: null` mengosongkan P; `fixedItems` mengganti **semua** butir. Membuat periode (anggaran pertama kosong, atau salinan) bila belum ada. `200 {data: BudgetDto}`. |
+
+**Periode berjalan dan salin lazy (K-5, D-32).**
+- "Hari ini" = `toLocalDate(now, users.timezone)`; hari mulai = `users.periodStartDay`. Anggaran berjalan = baris `periodStart <= hari ini <= periodEnd`.
+- Tidak ada: ambil anggaran terakhir dengan `periodEnd < hari ini`. Tidak ada juga → `GET` mengembalikan `null`, `PUT` membuat anggaran pertama dengan `periodFor({today, periodStartDay})`.
+- Ada: periode baru = `periodAfter({previousEnd, periodStartDay})`; bila `end` periode itu sudah lewat (pengguna absen) → `periodFor({today, periodStartDay})`. Ganti `periodStartDay` tidak menggeser periode berjalan; berlaku di periode berikutnya (periode transisi 1–31 hari). Tanggal tidak dihitung di service: semuanya engine (`periodFor`, `periodAfter`, `periodProgress`).
+- Isi salinan: `income`, `fixedTotal`, dan butir tagihan (id baru) disalin; **jatah** dibuat dari `categories.monthlyLimit` kategori fleksibel aktif (D-11), bukan dari jatah periode lalu; `savingsTarget` dihitung ulang dari target utama saat ini (`savedAmount` terkini).
+- Anggaran pertama (lewat `PUT`) juga membuat jatah dari default dan mengunci S dari target utama yang sudah ada.
+- Balapan: `INSERT ... ON CONFLICT (userId, periodStart) DO NOTHING RETURNING id`; hanya pembuat yang menerima baris yang mengisi butir dan jatah, yang kalah membaca baris pemenang (setelah commit pemenang). `PUT` mengunci baris anggaran (`FOR UPDATE`) sebelum hapus + insert butir, sehingga dua `PUT` serentak tidak menggandakan butir.
+
+**S dan F.**
+- `budgets.savingsTarget` (S) diisi saat periode dibuat: `savingsNeed(...)` target tabungan utama aktif (`isPrimary AND archivedAt IS NULL`), 0 selain itu (termasuk target batas belanja). **Tidak** dihitung ulang saat `savedAmount` berubah (D-31). `BudgetsService.recomputeSavingsTarget(userId, manager)` dipanggil BE-8 hanya saat definisi target berubah (buat, hapus, arsip, ganti utama, `targetAmount`, `deadline`), di transaksi yang sama; tanpa anggaran periode berjalan tidak berbuat apa-apa.
+- `BudgetDto.flexibleFund` = `flexibleFund({income, fixedTotal, primaryGoal}).F` dengan tabungan → `{monthlyNeed: savingsTarget}` dan batas belanja → `{cap: targetAmount}`. `income = null` → `flexibleFund`, `maxRealistic` = `null`, `savingsRejected = false`. `savingsRejected` = `rejected` engine (S > P − T). `totalDays` dari `periodProgress` (dihitung dengan `today = periodStart` agar tak bergantung jam).
+- `overAllocated` = `allocationTotal > max(F, 0)`; `F = null` → `false`. Σ jatah = 0 tidak pernah dianggap melebihi dana, walau F negatif (selisih kecil dari kontrak §3.2: `allocationTotal > F`).
+
+**Butir tagihan tetap (D-08, A-26).**
+- Divalidasi per butir oleh `parseFixedItems` (`dto/parse-fixed-items.ts`), bukan lewat `BaseValidationPipe`: pipe hanya melaporkan constraint tingkat atas (error nested menjadi `unknown_error`). Error berbentuk `{code, detail, attr}` dengan `attr` berindeks (`fixedItems[2].amount`); semua butir dilaporkan sekaligus. Kode: `isNotEmpty`, `isString`, `maxLength`, `isInt`, `min`, `max`, `isUuid`, `isObject`, `whitelistValidation`. `fixedItems` di amplop: `isArray`, `arrayMaxSize` (50). Σ amount di atas safe integer → `max` dengan `attr: fixedItems`.
+- `categoryId` butir harus milik pengguna dan `kind = fixed` (arsip diterima); selain itu 400 `fixedItemCategoryInvalid` dengan `attr: fixedItems[i].categoryId`. Seluruh PUT dibatalkan (termasuk periode yang baru dibuat).
+- `userId` anak diisi dari anggaran yang sudah diverifikasi milik pengguna (FK komposit `(budgetId, userId)` menjadi lapisan kedua).
+- Urutan `fixedItems` di respons: `dueDay` ascending (tanpa jatuh tempo terakhir), lalu `name`, lalu `id`. Tabel tidak punya kolom urutan, jadi urutan input tidak dipertahankan.
+
+**Antarmuka internal (dibekukan, §3.8).** `findCurrent(userId, manager?) → Budget | null` (lazy), `ensureCurrent(userId, manager) → Budget` (membuat anggaran pertama bila belum ada), `toDto(userId, budget, manager?) → BudgetDto` (parameter `manager` opsional ditambahkan di akhir), `recomputeSavingsTarget(userId, manager) → void`. Tanpa `manager`, `findCurrent` membaca dengan koneksi biasa dan hanya membuka transaksi bila harus menyalin periode.
+
+**Uji.** `test/budgets.e2e-spec.ts` memalsukan hanya `Date` (`jest.useFakeTimers({ now, doNotFake: [...] })`: 2027-03-15 12:00 WIB) dan menggeser periode lewat `UPDATE budgets` untuk skenario salin, absen, dan periode transisi.
 
 ## 9. Selisih dokumentasi API (Scalar `/api/iqro`) vs kontrak §2 breakdown (S1-BE-9)
 Dokumen OpenAPI dihasilkan dari kode (`SwaggerModule.createDocument`) dan dibandingkan dengan kontrak §2 Sprint 1. **Semua 12 baris endpoint (15 operasi) ada dan perilakunya sesuai kontrak** (diuji e2e). Selisih di bawah hanya di **dokumentasi** Scalar, bukan perilaku runtime, kecuali dicatat lain. Kolom "Status": `diperbaiki` = sudah dibereskan di S1-BE-9; `terbuka` = file milik subtask lain/`src/common`, dilaporkan ke tech lead.

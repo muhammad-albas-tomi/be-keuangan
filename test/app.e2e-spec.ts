@@ -32,6 +32,10 @@ interface ListBody {
   data: { name: string }[];
 }
 
+interface BudgetBody {
+  data: { income: number | null } | null;
+}
+
 interface MeBody {
   data: { id: string; username: string };
 }
@@ -41,7 +45,7 @@ const SOME_ID = '00000000-0000-4000-8000-000000000000';
 
 /** Seluruh rute G2 (§2.3 breakdown). Yang butuh Bearer harus 401, bukan 404. */
 const PROTECTED_ROUTES: [
-  method: 'get' | 'post' | 'patch' | 'delete',
+  method: 'get' | 'post' | 'put' | 'patch' | 'delete',
   path: string,
 ][] = [
   ['get', '/api/v1/me'],
@@ -51,10 +55,13 @@ const PROTECTED_ROUTES: [
   ['post', '/api/v1/accounts'],
   ['get', `/api/v1/accounts/${SOME_ID}`],
   ['patch', `/api/v1/accounts/${SOME_ID}`],
+  ['delete', `/api/v1/accounts/${SOME_ID}`],
   ['get', '/api/v1/categories'],
   ['post', '/api/v1/categories'],
   ['get', `/api/v1/categories/${SOME_ID}`],
   ['patch', `/api/v1/categories/${SOME_ID}`],
+  ['get', '/api/v1/budgets/current'],
+  ['put', '/api/v1/budgets/current'],
 ];
 
 describe('AppModule (smoke e2e)', () => {
@@ -141,5 +148,21 @@ describe('AppModule (smoke e2e)', () => {
       .get('/api/v1/accounts')
       .set('Authorization', auth);
     expect(accounts.status).toBe(200);
+
+    // Anggaran G2: belum pernah ada → null; PUT membuat periode berjalan dan mengisi P.
+    const empty = await request(http)
+      .get('/api/v1/budgets/current')
+      .set('Authorization', auth);
+    expect(empty.status).toBe(200);
+    expect((empty.body as BudgetBody).data).toBeNull();
+
+    const filled = await request(http)
+      .put('/api/v1/budgets/current')
+      .set('Authorization', auth)
+      .send({ income: 5_000_000 });
+    expect(filled.status).toBe(200);
+    expect((filled.body as BudgetBody).data).toMatchObject({
+      income: 5_000_000,
+    });
   });
 });
