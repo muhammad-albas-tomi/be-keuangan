@@ -118,11 +118,13 @@ Filter (`AllExceptionFilter`) dan pipe (`BaseValidationPipe`) global didaftarkan
 - CI (`.github/workflows/pr-check.yml`) memakai service Postgres dengan `POSTGRES_DB=keuangan_test` dan `JWT_ACCESS_SECRET` khusus CI.
 
 ### 4.4 Harness e2e
-- `createTestApp({ imports, controllers?, providers? })` (`test/utils/app.ts`) membangun app dari `ConfigModule`, TypeORM, `AuthCoreModule`, modul yang diminta, `globalProviders`, lalu `configureApp` + `app.init()`. Modul fitur **tidak** perlu terdaftar di `AppModule`.
+- `createTestApp({ imports, controllers?, providers? })` (`test/utils/app.ts`) membangun app dari `ConfigModule`, TypeORM, `AuthCoreModule`, modul yang diminta, `globalProviders`, lalu `configureApp` + `app.init()`. Modul fitur diimpor langsung lewat `imports` (tidak perlu lewat `AppModule`). Smoke test `AppModule` sungguhan ada di `test/app.e2e-spec.ts` (§5.8).
 - TypeORM di harness memuat **semua** entitas lewat glob (`src/**/*.entity.ts`, sama seperti `database.ts`; **bukan** `autoLoadEntities`) dan migrasi (`src/database/migrations/*.ts`) langsung dari `src`, lalu `migrationsRun: true`. **Tidak butuh `pnpm build`.** Skema e2e = hasil migrasi, bukan `synchronize`. Karena `User` selalu termuat, relasi `user` di `UserOwnedEntity` ter-resolve walau `UsersModule` tidak diimpor (§3.1).
 - Setelah init, semua tabel `public` (kecuali `migrations`) di-`TRUNCATE ... RESTART IDENTITY CASCADE`, sekali per file tes (`truncateAllTables(dataSource)` juga diekspor untuk reset per tes). Harness menolak jalan bila nama DB tidak mengandung `test`.
 - File e2e dijalankan serial (`maxWorkers: 1` di `test/jest-e2e.json`) karena berbagi satu DB.
 - `signAccessToken(user, { expiresIn?, secret? })` (`test/utils/auth.ts`) menandatangani token dengan klaim produksi `{ sub, email }`. Token tidak butuh baris `users` (guard tidak membaca DB).
+- `test/setup-e2e.ts` juga mengunci `AUTH_COOKIE_SECURE=true` (env shell menang atas `.env`): tes mengasersi atribut `Secure` pada cookie refresh, sedangkan `.env` dev lokal boleh `false` untuk HTTP.
+- `testTypeOrmOptions(config)` diekspor agar tes yang memuat `AppModule` bisa mengganti koneksi DB (lihat §5.8).
 - Tutup app di `afterAll` dengan `await app.close()`.
 
 ## 5. Autentikasi
@@ -146,12 +148,13 @@ Target desain: DECISIONS D-18, D-19, D-20, D-12 (`refresh_tokens`), D-25. Fondas
 - Dependensi Sprint 1 sudah dipasang di G1 (dibekukan setelahnya): `@nestjs/jwt`, `cookie-parser`, `@node-rs/argon2` (prebuilt, tanpa build script), `@nestjs/throttler`.
 
 ### 5.2 `AuthModule` (S1-BE-4)
-`src/modules/auth/auth.module.ts`. Belum didaftarkan di `AppModule` (S1-BE-8); e2e: `createTestApp({ imports: [AuthModule] })`.
+`src/modules/auth/auth.module.ts`. Terdaftar di `AppModule` bersama `UsersModule`, `AccountsModule`, `CategoriesModule` (S1-BE-8). Mengimpor `CategoriesModule` untuk provisioning (§5.8). e2e: `createTestApp({ imports: [AuthModule, CategoriesModule] })`.
 
 | Berkas | Isi |
 | --- | --- |
 | `auth.controller.ts` | `POST /auth/{register,login,refresh,logout}` |
-| `auth.service.ts` | `register` (cek bentrok, hash, insert), `login` (identifier → user, verifikasi sandi) |
+| `auth.service.ts` | `register` (cek bentrok, hash, lalu `UserProvisioningService.provision`), `login` (identifier → user, verifikasi sandi) |
+| `provisioning/user-provisioning.service.ts` | `provision()`: insert user + seed kategori bawaan dalam satu transaksi (§5.8) |
 | `session/session.service.ts` | `issue`, `clear`, `refresh` (rotasi + reuse), `revoke` (logout) |
 | `session/refresh-token.ts` | buat token (32 byte CSPRNG, base64url), `hashRefreshToken` (sha256 hex), cek format |
 | `password/password.service.ts` | argon2id `hash` / `verify` |
@@ -163,7 +166,8 @@ Target desain: DECISIONS D-18, D-19, D-20, D-12 (`refresh_tokens`), D-25. Fondas
 `guards/`, `decorators/`, `auth-core.module.ts` tetap milik fondasi (§5.1); guard/dekorator baru AuthModule ada di `security/`.
 
 **Ekspor untuk modul lain** (§2.6 breakdown):
-- `SessionService.issue(user: User, res) → ResponseAuthSessionDto`: membuat sesi (family baru), menyetel cookie. Dipakai juga provisioning S1-BE-8.
+- `SessionService.issue(user: User, res) → ResponseAuthSessionDto`: membuat sesi (family baru), menyetel cookie. Dipakai `AuthController` untuk register dan login.
+- `UserProvisioningService.provision(input) → User`: user + kategori bawaan atomik (§5.8).
 - `SessionService.clear(res)`: menghapus cookie refresh (mis. `DELETE /me`).
 - `PasswordService.verify(hash, password)`: reauth `DELETE /me` (D-20). Tidak pernah melempar; hash rusak → `false`.
 - `OriginAllowlistGuard` dan `AuthThrottle()`: di-import langsung (`@UseGuards(OriginAllowlistGuard)`, `@AuthThrottle()`). `AuthThrottle()` butuh `AuthModule` terimpor di aplikasi/harness karena opsi throttler didaftarkan di sana.
@@ -173,8 +177,8 @@ Target desain: DECISIONS D-18, D-19, D-20, D-12 (`refresh_tokens`), D-25. Fondas
 - **Register** `{ email, username, password, name }` → **201** `{ data: AuthSessionDto }` + cookie refresh.
   - DTO menormalisasi: `email` trim+lowercase, `username` `normalizeUsername`, `name` trim. Validasi §2.4 (password 8–128).
   - Bentrok dicek **sebelum** insert (`email` atau `username`, termasuk baris soft-deleted karena constraint unik mencakupnya). Hasil: 409 `conflictError` berisi `emailTaken` (`attr: 'email'`) dan/atau `usernameTaken` (`attr: 'username'`); bila keduanya bentrok, keduanya dikirim dalam `errors`.
-  - Race (dua register serentak): insert gagal 23505 → `QueryFailedError.driverError.constraint` dipetakan `USERS_EMAIL_UNIQUE` → `emailTaken`, `USERS_USERNAME_UNIQUE` → `usernameTaken`. Constraint lain diteruskan apa adanya.
-  - `timezone` / `periodStartDay` memakai default DB. **Belum** men-seed kategori (S1-BE-8 memasang provisioning).
+  - Race (dua register serentak): insert gagal 23505 → dipetakan oleh `UserProvisioningService` (§5.8) ke `emailTaken` / `usernameTaken`.
+  - `timezone` / `periodStartDay` memakai default DB. Pengguna baru langsung punya 11 kategori bawaan (§5.8).
 - **Login** `{ identifier, password }` → **200** `{ data: AuthSessionDto }` + cookie refresh.
   - `identifier` di-trim; berisi `@` → cari `email = lower(identifier)`, selain itu → `username = normalizeUsername(identifier)`.
   - Identifier tak dikenal, sandi salah, atau hash rusak → **401 `invalidCredentials`** dengan body identik (kecuali `timestamp`). Untuk identifier tak dikenal tetap dijalankan satu verifikasi argon2 terhadap hash tiruan (dibuat sekali per proses) supaya waktu respons tidak membocorkan keberadaan akun.
@@ -210,8 +214,20 @@ Target desain: DECISIONS D-18, D-19, D-20, D-12 (`refresh_tokens`), D-25. Fondas
 - Penyimpanan in-memory per proses: dengan beberapa instance API, batas efektif = limit × jumlah instance (butuh storage bersama, mis. Redis, bila diskalakan).
 
 ### 5.7 Uji
-- Unit (`pnpm test -- src/modules/auth`): argon2id + hash rusak, format/hash refresh token, `resolveIdentifier`, `OriginAllowlistGuard`, pemetaan 23505 → `emailTaken`/`usernameTaken`, jalur verifikasi tiruan untuk identifier tak dikenal.
-- E2E (`test/auth.e2e-spec.ts`): register (normalisasi, atribut cookie, hash tersimpan), `emailTaken`/`usernameTaken`/keduanya, validasi; login email dan username beda kapitalisasi; `invalidCredentials` identik untuk 5 variasi gagal; rotasi; reuse → family dicabut dan family lain utuh; token kedaluwarsa; Origin hilang/asing → 403 tanpa efek; logout idempoten; throttle → 429 + `Retry-After`. Penyimpanan throttle dikosongkan per tes (`ThrottlerStorageService.onApplicationShutdown()`), karena semua request supertest berasal dari IP yang sama.
+- Unit (`pnpm test -- src/modules/auth`): argon2id + hash rusak, format/hash refresh token, `resolveIdentifier`, `OriginAllowlistGuard`, pemetaan 23505 → `emailTaken`/`usernameTaken` dan urutan insert user → seed di `UserProvisioningService`, jalur verifikasi tiruan untuk identifier tak dikenal.
+- E2E (`test/auth.e2e-spec.ts`): register (normalisasi, atribut cookie, hash tersimpan), `emailTaken`/`usernameTaken`/keduanya, validasi; login email dan username beda kapitalisasi; `invalidCredentials` identik untuk 5 variasi gagal; rotasi; reuse → family dicabut dan family lain utuh; token kedaluwarsa; Origin hilang/asing → 403 tanpa efek; logout idempoten; throttle → 429 + `Retry-After`; provisioning (§5.8). Penyimpanan throttle dikosongkan per tes (`ThrottlerStorageService.onApplicationShutdown()`), karena semua request supertest berasal dari IP yang sama.
+
+### 5.8 Provisioning pengguna dan seed kategori (D-23, S1-BE-8)
+`UserProvisioningService.provision({ email, username, name, passwordHash }) → User` (`src/modules/auth/provisioning/`), diekspor `AuthModule`. Dipanggil `AuthService.register` setelah cek bentrok dan hash sandi.
+
+- **Satu transaksi** (`DataSource.transaction`): `INSERT users` (`timezone`/`periodStartDay` default DB), lalu `CategoriesService.seedDefaults(user.id, manager)` dengan `manager` transaksi yang sama (satu `INSERT` multi-baris, 11 kategori `DEFAULT_CATEGORIES`, `monthlyLimit` null; lihat §8.3). Salah satu langkah gagal → rollback keduanya: tidak pernah ada pengguna tanpa kategori bawaan, atau kategori tanpa pengguna.
+- **Token sesi dikeluarkan setelah commit** (`SessionService.issue` di controller). Register yang gagal tidak meninggalkan baris `refresh_tokens` maupun cookie.
+- **Pemetaan bentrok unik:** di Postgres, 23505 membatalkan transaksi, jadi `QueryFailedError` ditangkap **di luar** transaksi lalu dipetakan lewat `driverError.constraint`: `UQ_users_email` → 409 `emailTaken`, `UQ_users_username` → 409 `usernameTaken`. Constraint lain (mis. bentrok nama kategori saat seed) diteruskan apa adanya sebagai 500, tidak disamarkan sebagai bentrok email/username.
+- **Dua lapis pertahanan:** `AuthService.register` mengecek bentrok lebih dulu (supaya email **dan** username yang sama-sama bentrok dilaporkan bersamaan); pelanggaran unik dari race lolos ke constraint DB dan dipetakan di atas. Dua register serentak dengan email sama → tepat satu 201 dan satu 409 `emailTaken`; transaksi yang kalah rollback, sehingga kategorinya tidak ada.
+- **Kontrak untuk pemanggil lain:** `provision` tidak menormalisasi dan tidak me-hash; pemanggil wajib mengirim `email`/`username` ternormalisasi (CHECK DB menolak yang tidak) dan `passwordHash` argon2id.
+- **Registrasi modul:** `AppModule` mengimpor `AuthCoreModule`, `AuthModule`, `UsersModule`, `AccountsModule`, `CategoriesModule`. Ini registrasi modul terakhir Sprint 1.
+- **Uji:** unit `user-provisioning.service.spec.ts`; e2e `test/auth.e2e-spec.ts` (register → 11 kategori milik pengguna itu saja; username bentrok tidak menambah baris user/kategori/token; `seedDefaults` dipaksa gagal → rollback penuh dan 500; dua register serentak) dan `test/app.e2e-spec.ts` (smoke lewat `AppModule` asli).
+- **Smoke `AppModule`:** `typeOrmConfig()` asli memuat entitas/migrasi dari `dist` dan DB dev, sehingga `jest.mock('src/database/database')` menggantinya dengan `testTypeOrmOptions` (DB uji, entitas/migrasi dari `src`). Selebihnya `AppModule`, provider global, dan `configureApp` asli. Tes memeriksa 10 rute terlindungi → 401 `notAuthenticated` (bukan 404 bila modul tidak terdaftar), rute `/auth/*` aktif, rute tak dikenal 404, dan alur register → `/me` → 11 kategori.
 
 ## 6. Engine batas harian
 
@@ -334,7 +350,7 @@ Migrasi `src/database/migrations/1797835323549-CreateAccounts.ts`. Entitas `Acco
 `test/utils/factories.ts`: `createUser(ds, overrides?)` menyimpan `User` dengan email/username acak unik. Default `passwordHash` = `UNUSABLE_PASSWORD_HASH` (bukan hash argon2, login selalu gagal); uji login wajib mengisi `passwordHash` hasil hash sendiri. Dipakai bersama `createTestApp` (§4.4): `createUser(app.get(DataSource), …)`.
 
 ## 8. Modul fitur
-Semua modul fitur G2 **belum** terdaftar di `AppModule` (dikerjakan S1-BE-8); e2e masing-masing memakai `createTestApp({ imports: [XModule] })`. Semua rute memakai `@UseGuards(JwtAuthGuard)` dan `@CurrentUser('id')`; `userId` tidak pernah diambil dari body.
+Semua modul fitur G2 terdaftar di `AppModule` (§5.8); e2e masing-masing memakai `createTestApp({ imports: [XModule] })`. Semua rute memakai `@UseGuards(JwtAuthGuard)` dan `@CurrentUser('id')`; `userId` tidak pernah diambil dari body.
 
 ### 8.1 Profil `GET/PATCH /me` (F01-4, D-06, D-25, S1-BE-7)
 Modul `src/modules/users/` (`UsersModule`; mengekspor `UsersService` dan `UsersRepository`).

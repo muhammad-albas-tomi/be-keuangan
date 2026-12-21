@@ -8,3 +8,5 @@ process.env.DATABASE_NAME ??= 'keuangan_test';
 process.env.JWT_ACCESS_SECRET ??=
   'e2e-only-jwt-access-secret-do-not-use-in-prod';
 process.env.CORS_ORIGINS ??= 'http://localhost:3000';
+// Tes mengasersi atribut `Secure` pada cookie refresh; `.env` dev lokal boleh `false` (HTTP).
+process.env.AUTH_COOKIE_SECURE ??= 'true';

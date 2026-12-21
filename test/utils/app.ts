@@ -20,7 +20,7 @@ export interface CreateTestAppOptions {
 
 const SRC_DIR = join(__dirname, '..', '..', 'src');
 
-function testTypeOrmOptions(
+export function testTypeOrmOptions(
   config: ConfigService<EnvironmentVariables, true>,
 ): TypeOrmModuleOptions {
   const database = config.get<string>('DATABASE_NAME');

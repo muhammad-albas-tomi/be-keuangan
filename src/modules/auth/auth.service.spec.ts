@@ -1,12 +1,9 @@
 import { HttpException } from '@nestjs/common';
-import { QueryFailedError, Repository } from 'typeorm';
-import {
-  User,
-  USERS_EMAIL_UNIQUE,
-  USERS_USERNAME_UNIQUE,
-} from '../users/entities/user.entity';
+import { Repository } from 'typeorm';
+import { User } from '../users/entities/user.entity';
 import { AuthService } from './auth.service';
 import { PasswordService } from './password/password.service';
+import { UserProvisioningService } from './provisioning/user-provisioning.service';
 
 const DTO = {
   email: 'budi@example.com',
@@ -14,14 +11,6 @@ const DTO = {
   password: 'rahasia-sekali',
   name: 'Budi',
 };
-
-function uniqueViolation(constraint: string): QueryFailedError {
-  return new QueryFailedError(
-    'INSERT INTO "users" ...',
-    [],
-    Object.assign(new Error('duplicate key'), { code: '23505', constraint }),
-  );
-}
 
 async function catchError(promise: Promise<unknown>): Promise<unknown> {
   try {
@@ -35,68 +24,77 @@ async function catchError(promise: Promise<unknown>): Promise<unknown> {
 describe('AuthService', () => {
   let users: {
     find: jest.Mock;
-    create: jest.Mock;
-    save: jest.Mock;
     findOneBy: jest.Mock;
   };
   let passwords: { hash: jest.Mock; verify: jest.Mock };
+  let provisioning: { provision: jest.Mock };
   let service: AuthService;
 
   beforeEach(() => {
     users = {
       find: jest.fn().mockResolvedValue([]),
-      create: jest.fn((data: Partial<User>) => data),
-      save: jest.fn(),
       findOneBy: jest.fn(),
     };
     passwords = {
       hash: jest.fn().mockResolvedValue('$argon2id$hash'),
       verify: jest.fn(),
     };
+    provisioning = { provision: jest.fn() };
     service = new AuthService(
       users as unknown as Repository<User>,
       passwords as unknown as PasswordService,
+      provisioning as unknown as UserProvisioningService,
     );
   });
 
-  describe('register: pelanggaran unik dari race (23505) dipetakan lewat nama constraint', () => {
+  describe('register', () => {
+    it('menyerahkan hash (bukan sandi mentah) ke provisioning dan mengembalikan penggunanya', async () => {
+      const created = { id: 'user-1' };
+      provisioning.provision.mockResolvedValue(created);
+
+      await expect(service.register(DTO)).resolves.toBe(created);
+
+      expect(passwords.hash).toHaveBeenCalledWith(DTO.password);
+      expect(provisioning.provision).toHaveBeenCalledWith({
+        email: DTO.email,
+        username: DTO.username,
+        name: DTO.name,
+        passwordHash: '$argon2id$hash',
+      });
+    });
+
     it.each([
-      [USERS_EMAIL_UNIQUE, 'emailTaken', 'email'],
-      [USERS_USERNAME_UNIQUE, 'usernameTaken', 'username'],
-    ])('%s → 409 %s', async (constraint, code, attr) => {
-      users.save.mockRejectedValue(uniqueViolation(constraint));
+      ['email', [{ email: DTO.email, username: 'lain' }], ['emailTaken']],
+      [
+        'username',
+        [{ email: 'lain@example.com', username: DTO.username }],
+        ['usernameTaken'],
+      ],
+      [
+        'keduanya',
+        [
+          { email: DTO.email, username: 'lain' },
+          { email: 'lain@example.com', username: DTO.username },
+        ],
+        ['emailTaken', 'usernameTaken'],
+      ],
+    ])(
+      'bentrok %s → 409 tanpa hash dan tanpa provisioning',
+      async (_label, rows, codes) => {
+        users.find.mockResolvedValue(rows);
 
-      const error = await catchError(service.register(DTO));
+        const error = await catchError(service.register(DTO));
 
-      expect(error).toBeInstanceOf(HttpException);
-      expect((error as HttpException).getStatus()).toBe(409);
-      expect((error as HttpException).getResponse()).toEqual([
-        { code, detail: expect.any(String) as unknown, attr },
-      ]);
-    });
-
-    it('constraint lain tidak disamarkan sebagai bentrok email/username', async () => {
-      const original = uniqueViolation('PK_users');
-      users.save.mockRejectedValue(original);
-
-      await expect(service.register(DTO)).rejects.toBe(original);
-    });
-  });
-
-  it('register menyimpan hash, bukan sandi mentah', async () => {
-    users.save.mockImplementation((user: Partial<User>) =>
-      Promise.resolve(user),
+        expect((error as HttpException).getStatus()).toBe(409);
+        expect(
+          ((error as HttpException).getResponse() as { code: string }[]).map(
+            ({ code }) => code,
+          ),
+        ).toEqual(codes);
+        expect(passwords.hash).not.toHaveBeenCalled();
+        expect(provisioning.provision).not.toHaveBeenCalled();
+      },
     );
-
-    await service.register(DTO);
-
-    expect(passwords.hash).toHaveBeenCalledWith(DTO.password);
-    expect(users.save).toHaveBeenCalledWith({
-      email: DTO.email,
-      username: DTO.username,
-      name: DTO.name,
-      passwordHash: '$argon2id$hash',
-    });
   });
 
   it('login: identifier tak dikenal tetap menjalankan verifikasi argon2 (waktu respons setara)', async () => {

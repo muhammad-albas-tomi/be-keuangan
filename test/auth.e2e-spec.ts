@@ -6,6 +6,9 @@ import { hash } from '@node-rs/argon2';
 import { IAccessTokenClaims } from 'src/common/interfaces/jwt-payload.interface';
 import { EnvironmentVariables } from 'src/config/env.validation';
 import { AuthModule } from 'src/modules/auth/auth.module';
+import { CategoriesModule } from 'src/modules/categories/categories.module';
+import { CategoriesService } from 'src/modules/categories/categories.service';
+import { Categories } from 'src/modules/categories/entities/categories.entity';
 import { RefreshToken } from 'src/modules/auth/entities/refresh-token.entity';
 import { hashRefreshToken } from 'src/modules/auth/session/refresh-token';
 import { User } from 'src/modules/users/entities/user.entity';
@@ -60,7 +63,7 @@ describe('Auth: register, login, refresh, logout (e2e)', () => {
   let passwordHash: string;
 
   beforeAll(async () => {
-    app = await createTestApp({ imports: [AuthModule] });
+    app = await createTestApp({ imports: [AuthModule, CategoriesModule] });
     http = app.getHttpServer();
     ds = app.get(DataSource);
     passwordHash = await hash(PASSWORD);
@@ -102,6 +105,13 @@ describe('Auth: register, login, refresh, logout (e2e)', () => {
     expect(res.status).toBe(200);
     return refreshCookieOf(res).value;
   };
+
+  /** Tes berbagi satu DB (truncate hanya per file), jadi bandingkan selisih, bukan angka mutlak. */
+  const countRows = async () => ({
+    users: await ds.getRepository(User).count(),
+    categories: await ds.getRepository(Categories).count(),
+    tokens: await ds.getRepository(RefreshToken).count(),
+  });
 
   const expectSession = (res: request.Response, user: Partial<User>) => {
     const { data } = res.body as SessionBody;
@@ -175,6 +185,132 @@ describe('Auth: register, login, refresh, logout (e2e)', () => {
       const row = await tokenRow(cookie.value);
       expect(row.tokenHash).not.toBe(cookie.value);
       expect(row.userId).toBe(stored.id);
+    });
+
+    it('men-seed 11 kategori bawaan (D-23) milik pengguna itu saja', async () => {
+      const other = await createUser(ds);
+      const res = await register({
+        email: 'seed@example.com',
+        username: 'seed_user',
+        password: PASSWORD,
+        name: 'Seed',
+      });
+      expect(res.status).toBe(201);
+      const { id } = (res.body as SessionBody).data.user as { id: string };
+
+      const rows = await ds.getRepository(Categories).find({
+        where: { userId: id },
+        order: { createdAt: 'ASC', name: 'ASC' },
+      });
+      expect(
+        rows.map(({ name, kind, monthlyLimit, archivedAt }) => ({
+          name,
+          kind,
+          monthlyLimit,
+          archivedAt,
+        })),
+      ).toEqual(
+        expect.arrayContaining(
+          [
+            ...[
+              'Makan',
+              'Transport',
+              'Belanja harian',
+              'Hiburan',
+              'Kesehatan',
+              'Lainnya',
+            ].map((name) => ({ name, kind: 'flexible' })),
+            ...['Sewa', 'Listrik', 'Internet', 'Cicilan', 'Langganan'].map(
+              (name) => ({ name, kind: 'fixed' }),
+            ),
+          ].map(
+            (expected) =>
+              expect.objectContaining({
+                ...expected,
+                monthlyLimit: null,
+                archivedAt: null,
+              }) as unknown,
+          ),
+        ),
+      );
+      expect(rows).toHaveLength(11);
+      expect(
+        await ds.getRepository(Categories).countBy({ userId: other.id }),
+      ).toBe(0);
+    });
+
+    it('username bentrok → 409 dan tidak ada baris user maupun kategori baru', async () => {
+      const existing = await createUser(ds);
+      const before = await countRows();
+
+      const res = await register({
+        email: 'gagal@example.com',
+        username: existing.username,
+        password: PASSWORD,
+        name: 'X',
+      });
+
+      expect(res.status).toBe(409);
+      expect(await countRows()).toEqual(before);
+      expect(
+        await ds.getRepository(User).existsBy({ email: 'gagal@example.com' }),
+      ).toBe(false);
+    });
+
+    it('seed gagal → seluruh transaksi dibatalkan: tidak ada user, kategori, maupun token (500)', async () => {
+      const before = await countRows();
+      const seed = jest
+        .spyOn(app.get(CategoriesService), 'seedDefaults')
+        .mockRejectedValueOnce(new Error('seed gagal'));
+      try {
+        const res = await register({
+          email: 'rollback@example.com',
+          username: 'rollback_user',
+          password: PASSWORD,
+          name: 'Rollback',
+        });
+
+        expect(res.status).toBe(500);
+        expect(res.headers['set-cookie']).toBeUndefined();
+      } finally {
+        seed.mockRestore();
+      }
+      expect(await countRows()).toEqual(before);
+    });
+
+    it('dua register serentak dengan email sama → tepat satu 201, satu 409 emailTaken, satu set kategori', async () => {
+      const before = await countRows();
+      const responses = await Promise.all(
+        ['serentak_a', 'serentak_b'].map((username) =>
+          register({
+            email: 'serentak@example.com',
+            username,
+            password: PASSWORD,
+            name: 'Serentak',
+          }),
+        ),
+      );
+
+      const statuses = responses.map((res) => res.status).sort();
+      expect(statuses).toEqual([201, 409]);
+      const loser = responses.find((res) => res.status === 409)!;
+      expect((loser.body as ErrorBody).errors).toEqual([
+        { code: 'emailTaken', detail: ANY_STRING, attr: 'email' },
+      ]);
+      expect(loser.headers['set-cookie']).toBeUndefined();
+
+      const users = await ds
+        .getRepository(User)
+        .findBy({ email: 'serentak@example.com' });
+      expect(users).toHaveLength(1);
+      expect(
+        await ds.getRepository(Categories).countBy({ userId: users[0].id }),
+      ).toBe(11);
+      expect(await countRows()).toEqual({
+        users: before.users + 1,
+        categories: before.categories + 11,
+        tokens: before.tokens + 1,
+      });
     });
 
     it('email bentrok (beda kapitalisasi) → 409 emailTaken', async () => {
