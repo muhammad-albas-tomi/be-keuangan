@@ -511,5 +511,17 @@ describe('Kategori F06 (e2e)', () => {
       const res = await list(carolAuth, query);
       expectError(res, 400, 'validationError', code, attr);
     });
+
+    it('400 isIn untuk orderBy di luar whitelist (createdAt, name)', async () => {
+      const res = await list(carolAuth, { orderBy: 'monthlyLimit:ASC' });
+      expect(res.status).toBe(400);
+      const body = res.body as { type: string; errors: unknown[] };
+      expect(body.type).toBe('validationError');
+      // `flat()`: bentuk sebelum/sesudah perbaikan AllExceptionFilter (array 400 bersarang).
+      expect(body.errors.flat()[0]).toMatchObject({
+        code: 'isIn',
+        attr: 'orderBy',
+      });
+    });
   });
 });
