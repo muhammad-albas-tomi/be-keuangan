@@ -91,12 +91,13 @@ export class MeController {
 
   /**
    * Hapus akun permanen (D-20). `JwtAuthGuard` (level controller) berjalan lebih dulu daripada
-   * `AuthThrottle()`, sehingga hanya request ber-Bearer yang dihitung throttle; guard keduanya
-   * berjalan sebelum validasi body. Cookie refresh dihapus hanya bila penghapusan berhasil.
+   * `AuthThrottle()`, sehingga hanya request ber-Bearer yang dihitung throttle (per IP dan per
+   * akun, supaya token curian dari banyak IP tidak bisa menebak sandi); guard berjalan sebelum
+   * validasi body. Cookie refresh dihapus hanya bila penghapusan berhasil.
    */
   @Delete()
   @HttpCode(HttpStatus.NO_CONTENT)
-  @AuthThrottle()
+  @AuthThrottle({ perAccount: true })
   @ApiOperation({
     summary:
       'Hapus akun permanen (konfirmasi sandi); semua data pengguna ikut terhapus',

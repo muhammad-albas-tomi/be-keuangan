@@ -52,6 +52,9 @@ describe('Hapus akun DELETE /me (e2e)', () => {
     app = await createTestApp({
       imports: [AuthModule, UsersModule, CategoriesModule, AccountsModule],
     });
+    // `X-Forwarded-For` dipercaya (membedakan IP klien) hanya di berkas ini. `TRUST_PROXY` env
+    // tidak bisa dipakai: `ConfigModule.forRoot` membacanya saat modul diimpor.
+    app.set('trust proxy', true);
     http = app.getHttpServer();
     ds = app.get(DataSource);
     throttleLimit = app
@@ -134,9 +137,14 @@ describe('Hapus akun DELETE /me (e2e)', () => {
     };
   }
 
-  const deleteMe = (token: string | null, body: object = {}) => {
+  const deleteMe = (
+    token: string | null,
+    body: object = {},
+    clientIp?: string,
+  ) => {
     const req = request(http).delete('/api/v1/me');
     if (token) req.set('Authorization', bearer(token));
+    if (clientIp) req.set('X-Forwarded-For', clientIp);
     return req.send(body);
   };
 
@@ -444,6 +452,84 @@ describe('Hapus akun DELETE /me (e2e)', () => {
       expectClientError(blocked, 429, 'tooManyRequests');
       expect(Number(blocked.headers['retry-after'])).toBeGreaterThan(0);
       expect(await rowsOf(victim.id)).toMatchObject({ users: 1 });
+    });
+
+    it('batas per akun: IP berbeda-beda tetap kena 429 setelah limit, walau sandi benar', async () => {
+      const victim = await signUp('korban');
+
+      for (let i = 0; i < throttleLimit; i++) {
+        expectClientError(
+          await deleteMe(
+            victim.accessToken,
+            { password: 'tebakan' },
+            `203.0.113.${i + 1}`,
+          ),
+          401,
+          'reauthFailed',
+        );
+      }
+      const blocked = await deleteMe(
+        victim.accessToken,
+        { password: victim.password },
+        '198.51.100.77',
+      );
+
+      expectClientError(blocked, 429, 'tooManyRequests');
+      expect(Number(blocked.headers['retry-after'])).toBeGreaterThan(0);
+      expect((await rowsOf(victim.id)).users).toBe(1);
+    });
+
+    it('batas per akun tidak memengaruhi akun lain (walau dari IP yang sama)', async () => {
+      const victim = await signUp('korban');
+      const other = await signUp('lain');
+      for (let i = 0; i < throttleLimit; i++) {
+        await deleteMe(
+          victim.accessToken,
+          { password: 'tebakan' },
+          `203.0.113.${i + 1}`,
+        );
+      }
+      expectClientError(
+        await deleteMe(
+          victim.accessToken,
+          { password: victim.password },
+          '203.0.113.1',
+        ),
+        429,
+        'tooManyRequests',
+      );
+
+      const res = await deleteMe(
+        other.accessToken,
+        { password: other.password },
+        '198.51.100.9',
+      );
+
+      expect(res.status).toBe(204);
+      expect((await rowsOf(victim.id)).users).toBe(1);
+      expect((await rowsOf(other.id)).users).toBe(0);
+    });
+
+    it('batas per IP tetap berlaku lintas akun (token berbeda, IP sama)', async () => {
+      const first = await signUp('satu');
+      const second = await signUp('dua');
+      for (let i = 0; i < throttleLimit; i++) {
+        const actor = i % 2 === 0 ? first : second;
+        await deleteMe(
+          actor.accessToken,
+          { password: 'tebakan' },
+          '203.0.113.50',
+        );
+      }
+
+      const res = await deleteMe(
+        second.accessToken,
+        { password: second.password },
+        '203.0.113.50',
+      );
+
+      expectClientError(res, 429, 'tooManyRequests');
+      expect((await rowsOf(second.id)).users).toBe(1);
     });
 
     it('hitungan DELETE /me terpisah dari login dan register', async () => {
