@@ -1,10 +1,16 @@
-import { ConfigService } from '@nestjs/config';
+import { ConfigModule, ConfigService } from '@nestjs/config';
 import { NestFactory } from '@nestjs/core';
-import { ConfigModule } from 'src/config/config.module';
 import { DataSource, DataSourceOptions } from 'typeorm';
 
+/*
+CLI migrasi hanya butuh `DATABASE_*`. Sengaja tidak memakai `src/config/config.module`
+(validasi env penuh saat boot app), agar `pnpm mg`/`pnpm mr` dan job migrasi
+tidak menuntut secret aplikasi seperti `JWT_ACCESS_SECRET`.
+*/
 async function getConfigService() {
-  const app = await NestFactory.createApplicationContext(ConfigModule);
+  const app = await NestFactory.createApplicationContext(
+    ConfigModule.forRoot(),
+  );
   return app.get(ConfigService);
 }
 
