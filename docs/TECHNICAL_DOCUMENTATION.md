@@ -12,7 +12,8 @@ Dokumen hidup. Perbarui setiap ada perubahan arsitektural: auth flow, worker/cro
 ```
 src/
   bootstrap/     # configureApp() + provider global (filter, pipe); dipakai main.ts dan harness e2e
-  common/        # bawaan LazyNest: base entity/repository/service, response, exception filter, validation pipe
+  common/        # bawaan LazyNest: base entity/repository/service, response, exception filter, validation pipe;
+                 # tambahan S2: database/user-lock.ts (kunci tulis per pengguna, §3.4)
   config/        # ConfigModule global + validasi env saat boot (env.validation.ts)
   database/      # DataSource TypeORM + migrations/
   modules/       # modul fitur (pola LazyNest)
@@ -21,6 +22,9 @@ src/
     users/       # entities/user.entity.ts, UsersModule, MeController (GET/PATCH/DELETE /me), validators/is-time-zone.validator.ts
     categories/  # F06 kategori: CRUD tanpa DELETE, arsip via PATCH, seedDefaults (S1-BE-5)
     accounts/    # F04 akun/dompet: CRUD tanpa DELETE, arsip via PATCH (S1-BE-6)
+    transactions/ # F05 entitas Transaction + enum (S2-BE-2, §7.7); service/endpoint menyusul di S2-BE-4
+    sync/        # entitas SyncReceipt (S2-BE-2, §7.8); modul dan endpoint menyusul di S2-BE-5
+    budgets/, goals/  # entitas perencanaan (S2-BE-3, §7.9 s.d. §7.11)
   shared/
     budget-engine/  # engine batas harian (kanonik, D-07)
 scripts/
@@ -54,6 +58,7 @@ Temuan saat `lzn init` di proyek Nest 11, dan perbaikannya:
 | `@nestjs/jwt@12` ESM-only (`"type": "module"`) | Jest (CJS) gagal memuatnya | Dipin `@nestjs/jwt@^11` (lini Nest 11, CJS) |
 | `PaginationDto.limit` tanpa batas atas; `page`/`limit` memakai `IsNumber` | Klien bisa meminta seluruh tabel (`limit=1000000`); pecahan lolos | `@IsInt() @Min(1)` untuk keduanya, `@Max(100)` untuk `limit` (kontrak §2.1: 1–100) |
 | `BaseValidationPipe` menerima `value` `undefined` bila request tanpa body | `plainToInstance(metatype, undefined)` mengembalikan `undefined`, `validate()` melempar → 500 (login, `PATCH`/`DELETE /me`, dst. tanpa body) | `plainToInstance(metatype, value ?? {})` → 400 `validationError` per field (S1-BE-9) |
+| Tulis `transactions`/`sync_receipts` oleh banyak request serentak: urutan commit bisa menyalip urutan `syncSeq`, sehingga kursor pull melewatkan baris (K-2) | Baris yang commit belakangan tidak pernah terkirim ke perangkat lain | `src/common/database/user-lock.ts`: `lockUserWrites(manager, userId)` = `pg_advisory_xact_lock(hashtextextended(userId, 0))`. Lihat §3.4 |
 
 ### 3.1 Pola entitas milik pengguna (D-15)
 - **Aturan baku (D-15, D-20; berlaku untuk Sprint 2 dan seterusnya):** setiap tabel yang menyimpan data milik pengguna (transaksi, target, notifikasi, perangkat push, dst.) **wajib** `extends UserOwnedEntity`, sehingga FK `userId → users(id)` berstatus `ON DELETE CASCADE`. `DELETE /me` (§5.9) hanya menghapus baris `users` dan bergantung sepenuhnya pada cascade: tabel milik pengguna tanpa FK cascade membuat data tertinggal setelah akun dihapus (pelanggaran UU PDP) atau membuat `DELETE` gagal 23503. Konsekuensinya:
@@ -79,6 +84,14 @@ Temuan saat `lzn init` di proyek Nest 11, dan perbaikannya:
 - `USERNAME_PATTERN = /^[a-z0-9_.]{3,30}$/` (juga dipakai CHECK DB).
 - `normalizeUsername(v)` = `trim().toLowerCase()`; dipakai login sebelum mencari username.
 - `@IsUsername()` = normalisasi (`@Transform`) + `@IsString()` + `@Matches(USERNAME_PATTERN)`. Kode error: `isString` / `matches`.
+
+### 3.4 Kunci tulis per pengguna (K-2, D-27)
+`lockUserWrites(manager: EntityManager, userId: string): Promise<void>` (`src/common/database/user-lock.ts`, beku sejak G1).
+- Menjalankan `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))` dengan `userId` sebagai parameter terikat. Kunci dilepas otomatis saat transaksi DB selesai (commit atau rollback); tidak ada `unlock`.
+- **Wajib dipanggil di dalam transaksi DB** (`dataSource.transaction(...)`, `manager` yang sama dengan penulisan berikutnya) sebelum menulis `transactions` atau `sync_receipts`. Setiap tulis kemudian mengambil `syncSeq` (`nextval`) di bawah kunci, sehingga urutan commit per pengguna = urutan `syncSeq` dan pull `syncSeq > cursor` tidak melewatkan baris.
+- Pengguna berbeda tidak saling memblokir. Dua tulis pengguna yang sama (mis. dua batch sinkron dari dua perangkat) berjalan berurutan.
+- Pemanggil (writer sinkron, S2-BE-4/5) bertanggung jawab memegang kunci; `TransactionWriter.apply` menerima `manager` yang kuncinya sudah dipegang.
+- Diuji: `src/common/database/user-lock.spec.ts` (parameter terikat) dan `test/transactions-schema.e2e-spec.ts` (tulis kedua menunggu pemegang kunci; pengguna lain tidak menunggu).
 
 ## 4. Konfigurasi
 
@@ -281,7 +294,7 @@ Spesifikasi: DECISIONS D-01 s.d. D-07. Sumber kanonik: `src/shared/budget-engine
 | `budget-engine.ts` | Implementasi. Fungsi murni, tanpa import, tanpa `Date.now()` / `new Date()` / `Math.random()` (dipaksa ESLint `no-restricted-syntax` di `eslint.config.mjs`). |
 | `fixtures.json` | Golden cases `{ version: 1, cases: [{ id, description, fn, input, expected \| expectedError }] }`. Nilai `expected` dihitung tangan dari D-01..D-06. `expectedError` berisi nama kelas error (saat ini selalu `"RangeError"`). |
 | `ENGINE_SHA256` | Format `sha256sum`: `<hex>  budget-engine.ts` dan `<hex>  fixtures.json`, diakhiri newline. |
-| `budget-engine.spec.ts` | (BE saja) menjalankan semua fixture lewat `engine[fn](input)` dan mencocokkan hash. |
+| `budget-engine.spec.ts` | (BE saja) menjalankan semua fixture lewat `engine[fn](input)` dan mencocokkan hash; ditambah dua uji properti konsistensi periode eksplisit vs `periodFor` (S2-BE-1). |
 
 `.gitattributes`: `src/shared/budget-engine/** -text` agar byte tidak diubah konversi akhir baris.
 
@@ -293,10 +306,14 @@ Semua fungsi menerima **satu objek input**. Nominal = integer rupiah (safe integ
 | --- | --- | --- | --- |
 | `toLocalDate` | `{ instant, timeZone }` — `instant` ISO 8601 **wajib ber-offset** (`Z` atau `±HH:MM`); `timeZone` IANA | `LocalDate` | D-06, BR-7. `Intl.DateTimeFormat('en-US', { calendar: 'gregory', numberingSystem: 'latn' })`. Instan tanpa offset ditolak karena hasilnya bergantung zona mesin. |
 | `periodFor` | `{ today, periodStartDay (1–31) }` | `{ start, end, totalDays, daysLeft }` | D-06. Awal periode = tanggal `periodStartDay`, di-clamp ke hari terakhir bulan. `end` = sehari sebelum awal periode berikutnya. `daysLeft` = N (inklusif hari ini). |
+| `periodAfter` | `{ previousEnd, periodStartDay (1–31) }` | `{ start, end, totalDays }` | K-5, D-32. `start = previousEnd + 1 hari`; `end` = akhir periode alami yang memuat `start` menurut `periodStartDay` (`periodFor({ today: start, periodStartDay }).end`). Bila `periodStartDay` berubah, hasilnya periode transisi 1–31 hari yang berakhir tepat sebelum batas periode alami baru. Tanggal tidak valid, hari mulai di luar 1–31, atau `start` jatuh di tahun > 9999 → `RangeError`. |
+| `periodProgress` | `{ today, start, end }` | `{ totalDays, daysLeft }` | K-5, D-32. Untuk periode eksplisit apa pun (termasuk transisi): `totalDays = end − start + 1`, `daysLeft` = N = `end − today + 1` (inklusif). `start > end` atau `today ∉ [start, end]` → `RangeError`. Untuk periode alami hasilnya identik dengan `periodFor` (diuji untuk setiap hari 2027–2028 × 31 hari mulai). |
 | `savingsNeed` | `{ targetAmount, savedAmount, deadline, today, periodStartDay }` | `{ monthsLeft, amount }` | D-04. `monthsLeft` = jumlah periode dari periode berjalan s.d. periode yang memuat `deadline`, inklusif, min 1. `amount = saved ≥ target ? 0 : ceil((target − saved) / monthsLeft)`. |
 | `flexibleFund` | `{ income: P, fixedTotal: T, primaryGoal }`; `primaryGoal = null \| { type: 'savings', monthlyNeed } \| { type: 'spending_cap', cap }` | `{ S, F, rejected, maxRealistic }` | D-03, BR-5. Tabungan: `S = monthlyNeed`, `F = P − T − S`, `rejected = S > P − T`. Batas belanja: `S = 0`, `F = min(C, P − T)`. Tanpa target: `S = 0`, `F = P − T`. `maxRealistic = max(0, P − T)` selalu diisi. |
 | `dailyLimit` | `{ F, spentBeforeToday: U_prev, spentToday: s, daysLeft: N, totalDays }` | `{ limit: B_h, remainingToday, remainingPeriod, status, initialPlan }` | D-01, D-02, D-05. `B_h = F − U_prev ≤ 0 ? 0 : floor((F − U_prev) / N)`; `remainingToday = B_h − s`; `remainingPeriod = F − U_prev − s`; status berurutan sesuai D-02 (perbandingan `5·s < 4·B_h` dengan BigInt); `initialPlan = F ≤ 0 ? 0 : floor(F / totalDays)`. Syarat `1 ≤ N ≤ totalDays`. |
 | `dailySnapshot` | `{ limit, spentToday, status }` | `{ plannedLimit, spent, carryOver, status }` | D-05. `carryOver = limit − spentToday` (boleh negatif). |
+
+`fixtures.json` memuat 90 kasus sejak S2-BE-1 (fungsi tambahan `periodAfter`, `periodProgress`). Salinan FE wajib mendaftarkan kedua fungsi itu pada peta fungsi yang menjalankan fixture, atau tes paritas FE gagal "fn tidak dikenal".
 
 Pembagian memakai BigInt sehingga `floor`/`ceil` eksak untuk seluruh rentang safe integer.
 
@@ -304,7 +321,7 @@ Pembagian memakai BigInt sehingga `floor`/`ceil` eksak untuk seluruh rentang saf
 - **`initialPlan = 0` saat `F ≤ 0`** (bukan pembagian negatif). Rencana awal harian tidak pernah negatif; kondisi minus terlihat dari `remainingPeriod`/`status`.
 - **BR-5 ditolak tetap mengembalikan `F`.** Bila `rejected: true` (kebutuhan tabungan `S > P − T`), `flexibleFund` tetap mengembalikan `F = P − T − S` apa adanya (bisa negatif), bukan melempar atau meng-clamp. Service memakai `rejected` untuk menolak pembuatan/perubahan target (BR-5); untuk target yang sudah ada, `F` dipakai apa adanya (negatif → BR-3 merah). `maxRealistic` memberi saran nilai maksimum.
 
-Pemakaian di service (Sprint 2+): `toLocalDate` → `periodFor` → `savingsNeed` (target tabungan utama) → `flexibleFund` → `dailyLimit` → `dailySnapshot` (cron 00:05).
+Pemakaian di service (Sprint 2+): `toLocalDate` → `periodFor` (periode pertama) atau `periodAfter` (periode berikutnya saat `today` melewati `periodEnd` baris `budgets`, lalu `periodFor` bila pengguna absen lebih dari satu periode) → `periodProgress` (N dan `totalDays` periode eksplisit) → `savingsNeed` (target tabungan utama) → `flexibleFund` → `dailyLimit` → `dailySnapshot` (cron 00:05).
 
 ### 6.3 Alur perubahan engine
 
@@ -388,7 +405,12 @@ Migrasi `src/database/migrations/1797835323549-CreateAccounts.ts`. Entitas `Acco
 - `openingBalance` boleh di-PATCH di S1 (A-5). S2 memutuskan apakah nilainya dikunci setelah ada transaksi.
 
 ### 7.5 Utilitas uji
-`test/utils/factories.ts`: `createUser(ds, overrides?)` menyimpan `User` dengan email/username acak unik. Default `passwordHash` = `UNUSABLE_PASSWORD_HASH` (bukan hash argon2, login selalu gagal); uji login wajib mengisi `passwordHash` hasil hash sendiri. Dipakai bersama `createTestApp` (§4.4): `createUser(app.get(DataSource), …)`.
+`test/utils/factories.ts` (beku sejak G1 S2):
+- `createUser(ds, overrides?)` menyimpan `User` dengan email/username acak unik. Default `passwordHash` = `UNUSABLE_PASSWORD_HASH` (bukan hash argon2, login selalu gagal); uji login wajib mengisi `passwordHash` hasil hash sendiri. Dipakai bersama `createTestApp` (§4.4): `createUser(app.get(DataSource), …)`.
+- `createAccount(ds, userId, overrides?)`: dompet tunai, nama unik acak, saldo awal 0.
+- `createCategory(ds, userId, overrides?)`: kategori fleksibel, nama unik acak, tanpa jatah.
+- `createTransaction(ds, userId, overrides?)`: pengeluaran manual Rp 10.000 pada akun dan kategori baru. Relasi yang dibutuhkan bentuk transaksinya dibuat otomatis (akun selalu; kategori untuk pengeluaran manual; akun tujuan untuk transfer). Nilai eksplisit, termasuk `null`, tidak pernah ditimpa, sehingga uji constraint bisa membangun baris yang sengaja tidak valid dan menunggu DB menolaknya. `deletedAt` bisa diisi untuk membuat tombstone.
+- Perencanaan: `test/utils/planning-factories.ts` (`createBudget`, `createGoal`, S2-BE-3).
 
 ### 7.6 Peta kepemilikan data dan cascade hapus akun (D-15, D-20)
 Seluruh FK `userId → users(id)` di bawah ini `ON DELETE CASCADE` (diverifikasi oleh `test/account-deletion.e2e-spec.ts`). Tambahkan baris di sini dan di tes itu untuk setiap tabel milik pengguna baru (aturan §3.1).
@@ -399,9 +421,93 @@ Seluruh FK `userId → users(id)` di bawah ini `ON DELETE CASCADE` (diverifikasi
 | `refresh_tokens` | 1 | `userId` | `ON DELETE CASCADE` | ya (semua family) |
 | `accounts` | 1 | `userId` | `ON DELETE CASCADE` | ya |
 | `categories` | 1 | `userId` | `ON DELETE CASCADE` | ya |
-| `transactions`, `goals`, `daily_snapshots`, `notification_settings`, push subscription (rencana S2–S4) | 2+ | `userId` | **wajib** `ON DELETE CASCADE` | wajib ya |
+| `transactions` | 2 | `userId` | `ON DELETE CASCADE` (FK ke `accounts`/`categories` = `NO ACTION`, D-30) | ya, termasuk tombstone |
+| `sync_receipts` | 2 | `userId` (+ `transactionId` → `transactions` `CASCADE`) | `ON DELETE CASCADE` | ya |
+| `budgets` | 2 | `userId` | `ON DELETE CASCADE` | ya |
+| `budget_fixed_items`, `category_allocations` | 2 | `userId` (+ `budgetId` → `budgets` `CASCADE`; `categoryId` → `categories` `NO ACTION`) | `ON DELETE CASCADE` | ya |
+| `goals` | 2 | `userId` | `ON DELETE CASCADE` | ya |
+| `daily_snapshots`, `notification_settings`, push subscription (rencana S3–S4) | 3+ | `userId` | **wajib** `ON DELETE CASCADE` | wajib ya |
+
+**Bukti cascade tabel transaksi (B5, D-30).** FK `transactions → accounts/categories` sengaja `NO ACTION`: akun/kategori yang masih dirujuk tidak bisa dihapus (23503, dasar 409 `accountHasTransactions`), tetapi `DELETE FROM users` meng-cascade ke akun, kategori, transaksi, dan receipt sekaligus tanpa gagal. `test/account-deletion.e2e-spec.ts` menyemai setiap pengguna dengan dua akun, pengeluaran, pemasukan, transfer, penyesuaian, tombstone, dan tiga receipt; menegaskan hapus akun langsung gagal 23503, lalu `DELETE /me` menghasilkan 0 baris di semua tabel (termasuk `transactions` dan `sync_receipts`) dan baris pengguna lain tidak berubah. Cascade tabel perencanaan dibuktikan `test/planning-schema.e2e-spec.ts`.
 
 Tabel tanpa `userId` yang berisi data pengguna tidak boleh ada; tabel referensi global (tanpa data pribadi) dikecualikan.
+
+### 7.7 `transactions` (F05, D-09, D-10, D-13, D-15, D-27..D-30, S2-BE-2)
+Migrasi `src/database/migrations/1797843576326-CreateTransactions.ts` (juga membuat `sync_receipts` dan sequence). Entitas `Transaction` (`src/modules/transactions/entities/transaction.entity.ts`) `extends UserOwnedEntity`; enum di `src/modules/transactions/enums/`. Endpoint dan service: S2-BE-4/5 (belum ada di G1).
+
+| Kolom | Tipe | Aturan |
+| --- | --- | --- |
+| `id`, `createdAt`, `updatedAt`, `deletedAt`, `createdBy`, `updatedBy`, `deletedBy` | | warisan `BaseEntity`. `deletedAt` terisi = **tombstone** sinkron (D-17); tidak pernah dihapus selama MVP (A-23) |
+| `userId` | uuid | FK `users(id)` `ON DELETE CASCADE`, indeks (warisan `UserOwnedEntity`) |
+| `accountId` | uuid | FK `FK_transactions_accountId` → `accounts(id)` **`NO ACTION`** (D-30) |
+| `toAccountId` | uuid null | FK `FK_transactions_toAccountId` → `accounts(id)` `NO ACTION`; hanya untuk transfer |
+| `categoryId` | uuid null | FK `FK_transactions_categoryId` → `categories(id)` `NO ACTION` |
+| `type` | varchar(16) | `expense`/`income`/`transfer` (`TransactionType`), CHECK `CHK_transactions_type` |
+| `source` | varchar(16) | `manual`/`adjustment` (`TransactionSource`), CHECK `CHK_transactions_source`; `recurring` ditambah S3 (F08) |
+| `amount` | bigint | `bigintTransformer` (D-13), CHECK `CHK_transactions_amount` (`> 0`) |
+| `occurredOn` | date | tanggal anggaran lokal `YYYY-MM-DD` (string di entitas; D-28) |
+| `occurredAt` | timestamptz | waktu dicatat di perangkat; hanya untuk urutan dalam hari |
+| `note` | varchar(200) null | |
+| `clientId` | uuid | `clientId` operasi create; unik per pengguna |
+| `version` | int default 1 | dinaikkan **eksplisit** oleh writer (`version = version + 1`); `@VersionColumn` tidak dipakai karena `repository.update()` tidak menaikkannya |
+| `syncSeq` | bigint | default `nextval('transactions_sync_seq')`, `bigintTransformer`. Writer **wajib** mengisi ulang `nextval` di setiap update dan hapus, di bawah `lockUserWrites` (§3.4) |
+
+CHECK bentuk transaksi (D-09 yang diubah D-29, D-10). Postgres melaporkan CHECK yang pertama gagal menurut urutan nama, jadi baris yang melanggar beberapa aturan menyebut satu constraint saja.
+
+| Constraint | Aturan |
+| --- | --- |
+| `CHK_transactions_transfer_target` | `(type = 'transfer') = (toAccountId IS NOT NULL)` |
+| `CHK_transactions_transfer_distinct` | `toAccountId IS NULL OR toAccountId <> accountId` |
+| `CHK_transactions_transfer_shape` | transfer ⇒ `categoryId IS NULL` dan `source = 'manual'` |
+| `CHK_transactions_expense_category` | expense manual ⇒ `categoryId` wajib |
+| `CHK_transactions_income_category` | income ⇒ `categoryId IS NULL` (K-8, D-29) |
+| `CHK_transactions_adjustment_shape` | `source = 'adjustment'` ⇒ type income/expense, `categoryId` dan `toAccountId` null |
+
+Indeks:
+- `UQ_transactions_userId_clientId` (unik) untuk anti duplikat sinkron.
+- `UQ_transactions_userId_syncSeq` (unik) untuk kursor pull.
+- `IDX_transactions_userId_occurredOn`, `IDX_transactions_userId_categoryId_occurredOn` (PRD §10, dengan `occurredOn`, D-28).
+- `IDX_transactions_accountId`, `IDX_transactions_toAccountId` (pemeriksaan FK dan saldo).
+
+Sequence `transactions_sync_seq` (`bigint`) dibuat manual di migrasi sebelum tabel dan `OWNED BY "transactions"."syncSeq"` (ikut terhapus bersama kolom). Karena sequence tidak transaksional, `syncSeq` boleh berlubang; yang dijamin hanyalah urutan naik dan keunikan.
+
+### 7.8 `sync_receipts` (K-3, D-27, S2-BE-2)
+Entitas `SyncReceipt` (`src/modules/sync/entities/sync-receipt.entity.ts`) `extends UserOwnedEntity`. Satu baris per `clientId` operasi sinkron, menyimpan hasil **awal**.
+
+| Kolom | Tipe | Aturan |
+| --- | --- | --- |
+| `userId` | uuid | FK `users(id)` `ON DELETE CASCADE`, indeks |
+| `clientId` | uuid | unik per pengguna: `UQ_sync_receipts_userId_clientId` |
+| `transactionId` | uuid null | FK → `transactions(id)` `ON DELETE CASCADE`, indeks `IDX_sync_receipts_transactionId`; null bila operasi ditolak tanpa baris |
+| `status` | varchar(16) | CHECK `CHK_sync_receipts_status`: `created`/`updated`/`deleted`/`duplicate`/`conflict`/`rejected` (`SYNC_STATUSES`) |
+| `errors` | jsonb null | `{ code, detail, attr }[]` untuk operasi `rejected` |
+
+Pembersihan baris lama: Sprint 3 (cron).
+
+### 7.9 `budgets` (D-08, D-12, K-5, K-6, S2-BE-3)
+Migrasi `src/database/migrations/1797843548122-CreatePlanning.ts` (bergantung hanya pada `users` dan `categories`). Semua tabel perencanaan menurunkan `UserOwnedEntity` (`userId` NOT NULL, indeks, FK `ON DELETE CASCADE` ke `users`, D-15/D-20), sehingga `DELETE FROM users` menghapus semuanya.
+
+| Kolom | Tipe | Aturan |
+| --- | --- | --- |
+| `periodStart`, `periodEnd` | `date` | CHECK `periodEnd >= periodStart`. Dibaca sebagai string `YYYY-MM-DD` |
+| `income` | `bigint` null | P rencana. CHECK `income IS NULL OR income >= 0` |
+| `fixedTotal` | `bigint` default 0 | T = Σ `budget_fixed_items.amount` (disimpan ulang oleh service). CHECK `>= 0` |
+| `savingsTarget` | `bigint` default 0 | S terkunci per periode (K-6, D-31). CHECK `>= 0` |
+
+Unik `UQ_budgets_user_period (userId, periodStart)`, dipakai `ON CONFLICT DO NOTHING` saat salin periode.
+
+### 7.10 `budget_fixed_items` dan `category_allocations` (D-08, D-11, S2-BE-3)
+- `budget_fixed_items`: `budgetId` FK `CASCADE`; `name varchar(50)`; `amount bigint` CHECK `>= 1`; `categoryId` FK **NO ACTION** (null); `dueDay smallint` null CHECK `BETWEEN 1 AND 31`. Kategori `fixed` ditegakkan service (A-26), bukan DB.
+- `category_allocations`: `budgetId` FK `CASCADE` (menggantikan `period_start` pada D-11); `categoryId` FK **NO ACTION**; `amount bigint` CHECK `>= 1`. Unik `UQ_category_allocations_budget_category (budgetId, categoryId)`. Tidak ada baris untuk "tanpa jatah". Kategori `flexible` dan Σ jatah ≤ F ditegakkan service (BE-9).
+- `NO ACTION` pada `categoryId` diperiksa di akhir statement, jadi `DELETE users` yang menghapus kategori dan jatahnya sekaligus tetap lolos; menghapus kategori sendirian yang masih dirujuk → 23503.
+- `userId` pada anak tidak dipaksa sama dengan `budgets.userId` oleh DB; service wajib mengisinya dari anggaran yang sudah diverifikasi milik pengguna.
+
+### 7.11 `goals` (D-03, D-12, S2-BE-3)
+`type varchar(16)` CHECK `IN ('savings','spending_cap')`; `name varchar(50)`; `targetAmount bigint` CHECK `>= 1`; `savedAmount bigint` default 0 CHECK `>= 0`; `deadline date` null; `isPrimary boolean` default false; `archivedAt timestamptz` null (arsip, bukan soft delete).
+- `CHK_goals_savings_deadline`: savings ⇒ `deadline` wajib.
+- `CHK_goals_cap_shape`: spending_cap ⇒ `deadline IS NULL` dan `savedAmount = 0`.
+- Indeks unik parsial `UQ_goals_user_primary ON goals (userId) WHERE "isPrimary" AND "archivedAt" IS NULL` (dibuat manual di migrasi; entitas memakai `synchronize: false`) menjamin paling banyak satu target utama aktif. Mengganti utama = turunkan yang lama lalu naikkan yang baru dalam satu transaksi (urutan itu, kalau tidak 23505).
+- Maks 3 target aktif dan "tepat satu utama bila ada target aktif" ditegakkan service BE-8, bukan DB.
 
 ## 8. Modul fitur
 Semua modul fitur G2 terdaftar di `AppModule` (§5.8); e2e masing-masing memakai `createTestApp({ imports: [XModule] })` (`UsersModule` sudah membawa `AuthModule` dan `CategoriesModule`). Semua rute memakai `@UseGuards(JwtAuthGuard)` dan `@CurrentUser('id')`; `userId` tidak pernah diambil dari body.

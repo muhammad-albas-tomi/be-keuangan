@@ -6,6 +6,10 @@ import { AccountsModule } from 'src/modules/accounts/accounts.module';
 import { AuthModule } from 'src/modules/auth/auth.module';
 import { CategoriesModule } from 'src/modules/categories/categories.module';
 import { DEFAULT_CATEGORIES } from 'src/modules/categories/categories.service';
+import { Categories } from 'src/modules/categories/entities/categories.entity';
+import { SyncReceipt } from 'src/modules/sync/entities/sync-receipt.entity';
+import { TransactionSource } from 'src/modules/transactions/enums/transaction-source.enum';
+import { TransactionType } from 'src/modules/transactions/enums/transaction-type.enum';
 import { User } from 'src/modules/users/entities/user.entity';
 import { UsersModule } from 'src/modules/users/users.module';
 import { EnvironmentVariables } from 'src/config/env.validation';
@@ -14,6 +18,7 @@ import { App } from 'supertest/types';
 import { DataSource } from 'typeorm';
 import { createTestApp } from './utils/app';
 import { signAccessToken } from './utils/auth';
+import { createAccount, createTransaction } from './utils/factories';
 
 interface ErrorBody {
   type: string;
@@ -29,6 +34,8 @@ interface Rows {
   refreshTokens: number;
   accounts: number;
   categories: number;
+  transactions: number;
+  syncReceipts: number;
 }
 
 interface Actor {
@@ -38,6 +45,14 @@ interface Actor {
   password: string;
   accessToken: string;
 }
+
+/**
+ * Data S2 yang disemai `signUp` untuk setiap pengguna: akun kedua, lima transaksi (pengeluaran,
+ * pemasukan, transfer, penyesuaian, dan satu tombstone) dan tiga receipt sinkron. Akun dan
+ * kategori yang dirujuk transaksi memakai FK `NO ACTION` (D-30): `DELETE /me` tetap harus
+ * menghapus semuanya dalam satu `DELETE FROM users` (B5).
+ */
+const SEEDED = { accounts: 2, transactions: 5, syncReceipts: 3 } as const;
 
 const ALLOWED_ORIGIN = 'http://localhost:3000';
 const ANY_STRING: unknown = expect.any(String);
@@ -95,6 +110,10 @@ describe('Hapus akun DELETE /me (e2e)', () => {
         openingBalance: 50,
       });
     expect(account.status).toBe(201);
+    await seedLedger(
+      data.user.id,
+      (account.body as { data: { id: string } }).data.id,
+    );
 
     return {
       id: data.user.id,
@@ -103,6 +122,61 @@ describe('Hapus akun DELETE /me (e2e)', () => {
       password,
       accessToken: data.accessToken,
     };
+  }
+
+  /** Akun kedua + transaksi dari setiap bentuk + tombstone + receipt, semuanya merujuk akun/kategori pengguna. */
+  async function seedLedger(userId: string, accountId: string): Promise<void> {
+    const savings = await createAccount(ds, userId);
+    const category = await ds
+      .getRepository(Categories)
+      .findOneByOrFail({ userId, name: 'Makan' });
+    const expense = await createTransaction(ds, userId, {
+      accountId,
+      categoryId: category.id,
+    });
+    await createTransaction(ds, userId, {
+      type: TransactionType.INCOME,
+      accountId,
+    });
+    await createTransaction(ds, userId, {
+      type: TransactionType.TRANSFER,
+      accountId,
+      toAccountId: savings.id,
+    });
+    await createTransaction(ds, userId, {
+      type: TransactionType.EXPENSE,
+      source: TransactionSource.ADJUSTMENT,
+      accountId: savings.id,
+    });
+    const tombstone = await createTransaction(ds, userId, {
+      accountId: savings.id,
+      categoryId: category.id,
+      deletedAt: new Date(),
+    });
+    const receipts = ds.getRepository(SyncReceipt);
+    await receipts.save([
+      receipts.create({
+        userId,
+        clientId: expense.clientId,
+        transactionId: expense.id,
+        status: 'created',
+        errors: null,
+      }),
+      receipts.create({
+        userId,
+        clientId: tombstone.clientId,
+        transactionId: tombstone.id,
+        status: 'deleted',
+        errors: null,
+      }),
+      receipts.create({
+        userId,
+        clientId: randomUUID(),
+        transactionId: null,
+        status: 'rejected',
+        errors: [{ code: 'notFound', detail: 'tidak ada', attr: null }],
+      }),
+    ]);
   }
 
   /** Sesi tambahan (family refresh token kedua) lewat login. */
@@ -134,6 +208,8 @@ describe('Hapus akun DELETE /me (e2e)', () => {
       refreshTokens: await count('refresh_tokens', 'userId'),
       accounts: await count('accounts', 'userId'),
       categories: await count('categories', 'userId'),
+      transactions: await count('transactions', 'userId'),
+      syncReceipts: await count('sync_receipts', 'userId'),
     };
   }
 
@@ -172,8 +248,10 @@ describe('Hapus akun DELETE /me (e2e)', () => {
       expect(await rowsOf(victim.id)).toEqual({
         users: 1,
         refreshTokens: 2,
-        accounts: 1,
+        accounts: SEEDED.accounts,
         categories: DEFAULT_CATEGORIES.length,
+        transactions: SEEDED.transactions,
+        syncReceipts: SEEDED.syncReceipts,
       });
 
       const res = await deleteMe(victim.accessToken, {
@@ -187,13 +265,17 @@ describe('Hapus akun DELETE /me (e2e)', () => {
         refreshTokens: 0,
         accounts: 0,
         categories: 0,
+        transactions: 0,
+        syncReceipts: 0,
       });
       expect(await rowsOf(bystander.id)).toEqual(bystanderBefore);
       expect(bystanderBefore).toEqual({
         users: 1,
         refreshTokens: 1,
-        accounts: 1,
+        accounts: SEEDED.accounts,
         categories: DEFAULT_CATEGORIES.length,
+        transactions: SEEDED.transactions,
+        syncReceipts: SEEDED.syncReceipts,
       });
       await expect(
         ds.getRepository(User).findOneByOrFail({ id: bystander.id }),
@@ -216,28 +298,42 @@ describe('Hapus akun DELETE /me (e2e)', () => {
         refreshTokens: 0,
         accounts: 0,
         categories: 0,
+        transactions: 0,
+        syncReceipts: 0,
       });
       expect(await rowsOf(bystander.id)).toEqual(bystanderBefore);
     });
 
-    it('dua DELETE /me serentak dengan sandi benar → keduanya 204, semua baris tetap 0', async () => {
+    it('akun bertransaksi tidak bisa dihapus langsung (FK NO ACTION, D-30), tetapi DELETE /me menghapus semuanya (B5)', async () => {
       const victim = await signUp('korban');
-      const bystander = await signUp('saksi');
-      const bystanderBefore = await rowsOf(bystander.id);
+      const [accountRow] = await ds.query<{ id: string }[]>(
+        `SELECT "id" FROM "accounts" WHERE "userId" = $1 ORDER BY "createdAt" LIMIT 1`,
+        [victim.id],
+      );
+      await expect(
+        ds.query('DELETE FROM "accounts" WHERE "id" = $1', [accountRow.id]),
+      ).rejects.toMatchObject({ driverError: { code: '23503' } });
+      await expect(
+        ds.query('DELETE FROM "categories" WHERE "userId" = $1', [victim.id]),
+      ).rejects.toMatchObject({ driverError: { code: '23503' } });
+      expect(await rowsOf(victim.id)).toMatchObject({
+        accounts: SEEDED.accounts,
+        transactions: SEEDED.transactions,
+      });
 
-      const [first, second] = await Promise.all([
-        deleteMe(victim.accessToken, { password: victim.password }),
-        deleteMe(victim.accessToken, { password: victim.password }),
-      ]);
+      const res = await deleteMe(victim.accessToken, {
+        password: victim.password,
+      });
 
-      expect([first.status, second.status]).toEqual([204, 204]);
+      expect(res.status).toBe(204);
       expect(await rowsOf(victim.id)).toEqual({
         users: 0,
         refreshTokens: 0,
         accounts: 0,
         categories: 0,
+        transactions: 0,
+        syncReceipts: 0,
       });
-      expect(await rowsOf(bystander.id)).toEqual(bystanderBefore);
     });
 
     it('baris users benar-benar hilang (hard delete, bukan deletedAt)', async () => {

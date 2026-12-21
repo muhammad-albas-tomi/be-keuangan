@@ -45,6 +45,7 @@ Target non-utama hanya dipantau (progres), tidak mengubah F.
 ### D-04 — Kebutuhan tabungan bulanan (BERLAKU)
 `S = saved ≥ X ? 0 : ceil((X − saved) / monthsLeft)`, dengan `monthsLeft` = jumlah periode dari periode berjalan sampai periode yang memuat `deadline`, inklusif, minimal 1. Deadline yang sudah lewat → `monthsLeft = 1`.
 BR-5/F03: tolak jika `S > P − T`; pesan memuat `maxRealistis = max(0, P − T)`.
+**Penjelas (Gate A S2, D-31):** `saved` memakai nilai saat S periode itu dikunci, bukan nilai langsung (live); setoran di tengah periode baru memengaruhi S periode berikutnya.
 
 ### D-05 — Rencana awal & carry-over (BERLAKU)
 - `rencanaAwal = floor(F / totalHariPeriode)`, dihitung dari F saat itu (bukan F di tanggal 1), untuk "perbandingan dengan rencana awal" di F07.
@@ -76,12 +77,13 @@ Sumber kanonik: repo BE. Perubahan di FE = salin dari BE (`scripts/sync-engine.s
 - `budgets.income` adalah P rencana. Transaksi pemasukan (termasuk gaji dari F08) hanya mengubah saldo akun, **tidak** mengubah P.
 - Transaksi pada kategori tetap tidak menambah U (BR-2). F08 untuk tagihan dihubungkan ke `budget_fixed_items` untuk pengingat jatuh tempo.
 
-### D-09 — Transaksi (BERLAKU)
+### D-09 — Transaksi (BERLAKU, diubah oleh D-29 dan D-28)
 Kolom tambahan: `to_account_id` (transfer), `updated_at`, `deleted_at`, `version` (integer, naik di setiap perubahan server).
 Constraint:
 - `amount > 0`
 - `type = 'transfer'` ⇔ `to_account_id IS NOT NULL AND category_id IS NULL AND to_account_id <> account_id`
-- `type <> 'transfer'` ⇒ `category_id IS NOT NULL`, kecuali penyesuaian (D-10).
+- ~~`type <> 'transfer'` ⇒ `category_id IS NOT NULL`, kecuali penyesuaian (D-10).~~ Diganti D-29 (K-8): hanya pengeluaran manual yang wajib berkategori; pemasukan tidak berkategori.
+- Tanggal transaksi ada dua kolom (`occurred_on` + `occurred_at`) sesuai D-28.
 
 ### D-10 — Transaksi penyesuaian (BERLAKU)
 **Kekurangan PRD:** F04 menyebut "transaksi penyesuaian", tapi enum tipe tidak memuatnya.
@@ -104,7 +106,7 @@ Kolom nominal bertipe `bigint`. Driver `pg` mengembalikan string, jadi kolom mem
 ## C. API & konvensi (menyesuaikan PRD dengan LazyNest)
 
 ### D-14 — Format respons, error, paginasi (BERLAKU)
-PRD meminta error `{code, message, details}` dan paginasi kursor. Keputusan: **ikut konvensi LazyNest dan boilerplate FE** (sudah saling kompatibel), yaitu sukses `{data, meta?}`, error `{type, errors:[{code, detail, attr}], path, timestamp}`, dan paginasi `page/limit`. Pengecualian: sinkronisasi offline memakai kursor `(updated_at, id)` (D-17).
+PRD meminta error `{code, message, details}` dan paginasi kursor. Keputusan: **ikut konvensi LazyNest dan boilerplate FE** (sudah saling kompatibel), yaitu sukses `{data, meta?}`, error `{type, errors:[{code, detail, attr}], path, timestamp}`, dan paginasi `page/limit`. Pengecualian: sinkronisasi offline memakai kursor, bukan paginasi `page/limit`. Bentuk kursor yang dipakai adalah `syncSeq` (D-27, K-2), **bukan** `(updated_at, id)` seperti usulan awal D-17.
 Prefix rute: `/api/v1`. Dokumentasi API (Scalar): `/api/iqro`.
 
 ### D-15 — Isolasi data per pengguna (BERLAKU, keamanan)
@@ -114,15 +116,15 @@ Prefix rute: `/api/v1`. Dokumentasi API (Scalar): `/api/iqro`.
 - Resource milik pengguna lain dibalas **404**, bukan 403.
 
 ### D-16 — Endpoint tambahan (BERLAKU, direvisi D-25)
-`POST /auth/logout`, `DELETE /accounts/:id` (409 jika sudah ada transaksi, sesuai F04), `GET /sync/transactions?cursor=` (D-17). Endpoint Google Sign-In dan WebAuthn dihapus oleh D-25.
+`POST /auth/logout`, `DELETE /accounts/:id` (409 jika sudah ada transaksi, sesuai F04), `GET /sync/transactions?cursor=` (D-17, D-27). Endpoint Google Sign-In dan WebAuthn dihapus oleh D-25.
 
-### D-17 — Protokol sinkronisasi (USULAN, implementasi Sprint 2)
+### D-17 — Protokol sinkronisasi (BERLAKU; dikonfirmasi dan dirinci oleh D-27, Gate A Sprint 2)
 **Kekurangan PRD:** hanya mengatur duplikat, belum mengatur konflik edit/hapus antar perangkat. Last-write-wins berbasis jam klien rentan selisih jam.
 **Keputusan:**
 - Push `POST /sync/transactions`: setiap operasi `{client_id, id, base_version, data | deleted:true}`.
 - Server membalas status per `client_id`: `created | updated | deleted | duplicate | conflict | rejected`.
 - `conflict` terjadi jika `base_version ≠ version` server. Server menang, dan baris terbaru server dikirim balik. Hapus selalu menang atas edit.
-- Pull: `GET /sync/transactions?cursor=` mengembalikan baris berubah termasuk tombstone (`deleted_at`).
+- Pull: `GET /sync/transactions?cursor=` mengembalikan baris berubah termasuk tombstone (`deleted_at`). Bentuk kursor ditetapkan D-27 (`syncSeq`).
 
 ---
 
@@ -181,7 +183,82 @@ Atas keputusan pengguna, mekanisme PIN dan kunci aplikasi dihapus. Meniadakan D-
 - Tidak ada dampak pada API: PIN memang tidak pernah punya sisi server.
 - Data lokal tetap dibersihkan saat keluar manual dan hapus akun.
 
-## G. Masih terbuka (butuh input)
+## G. Keputusan Gate A Sprint 2 (BERLAKU, 2026-12-21)
+
+Gate A Sprint 2 menyetujui **semua rekomendasi** K-1..K-12 pada `sprint2-breakdown.md` §7. Keputusan di bawah merinci dan, bila disebut, mengubah D-04, D-09, D-14, dan D-17. Rujukan `K-n` memetakan butir ke pertanyaan Gate A.
+
+### D-27 — Protokol sinkronisasi dirinci (K-1, K-2, K-3; BERLAKU, mengonfirmasi D-17)
+D-17 yang tadinya USULAN kini **BERLAKU** dengan rincian berikut.
+
+**Konflik (K-1).**
+- Server menang: update dengan `baseVersion ≠ version` server → `conflict` + baris server terkini, tanpa menimpa.
+- Hapus menang: update atas baris yang sudah dihapus → `conflict` + tombstone. Hapus mengabaikan `baseVersion` dan idempoten.
+- Payload `data` adalah **keadaan penuh** transaksi, bukan patch.
+- Operasi yang salah (validasi, akun/kategori bukan milik pengguna, baris tidak ada) → status `rejected` + `errors` **per operasi**, bukan HTTP 400. Satu operasi rusak tidak memblokir antrean. Batch tidak atomik: setiap operasi punya transaksi DB sendiri.
+- Klien menggabungkan operasi lokal sebelum kirim (create/update pending + edit → satu operasi; hapus atas create pending → operasi dibuang). Edit offline yang kalah terlihat sebagai `conflict`, tidak hilang diam-diam.
+
+**Kursor (K-2) — pengecualian D-14.**
+- Kursor pull = `transactions.syncSeq` (`bigint`, `nextval('transactions_sync_seq')`), diambil di **setiap tulis** (create, update, hapus) di dalam `pg_advisory_xact_lock` per pengguna (`lockUserWrites`, `src/common/database/user-lock.ts`). Dengan kunci itu urutan commit per pengguna sama dengan urutan `syncSeq`, sehingga pull tidak melewatkan baris yang commit belakangan.
+- Bukan `(updated_at, id)` (usulan awal D-17/D-14): `now()` Postgres = awal transaksi (baris yang commit belakangan bisa bertanda waktu lebih lama), dan JS hanya menyimpan ms sedangkan Postgres µs.
+- `nextCursor` = `syncSeq` baris terakhir sebagai string opak; bila tak ada baris, kursor masukan dikembalikan; `hasMore` = jumlah baris = `limit`. Meta pull `{ nextCursor, hasMore }` memakai DTO respons sendiri (pengecualian bentuk `meta` paginasi D-14). Baris diurutkan `syncSeq ASC` dan memuat tombstone.
+- `syncSeq` unik per pengguna (`UQ_transactions_userId_syncSeq`).
+
+**Idempotensi (K-3).**
+- Tabel `sync_receipts(userId, clientId, transactionId?, status, errors?)`, unik `(userId, clientId)`, menyimpan hasil **awal** setiap operasi (create, update, hapus).
+- `clientId` yang pernah berhasil → `duplicate` + baris terkini. Hasil awal `conflict`/`rejected` diulang apa adanya (termasuk `errors`) + baris terkini. `clientId` ganda dalam satu batch diperlakukan sama.
+- `transactions.clientId` (clientId operasi create) tetap unik per pengguna sebagai jaring pengaman kedua. Bentrok `id` di sync menjadi status per operasi, bukan 409 global.
+- Pembersihan receipt lama dijadwalkan Sprint 3 (cron).
+
+### D-28 — Tanggal transaksi: `occurredOn` + `occurredAt` (K-4; BERLAKU)
+- `occurred_on` (`date`): tanggal **anggaran lokal** pengguna saat dicatat; satu-satunya sumber U, periode, dan filter tanggal. Transaksi offline yang tersinkron keesokan harinya tetap jatuh di tanggal yang benar, dan ganti zona waktu (D-06) tidak memindahkan transaksi lama.
+- `occurred_at` (`timestamptz`, ISO 8601 ber-offset): waktu pencatatan di perangkat, hanya untuk urutan dalam satu hari.
+- Indeks PRD §10 `(user_id, occurred_at)` dan `(user_id, category_id, occurred_at)` menjadi `(userId, occurredOn)` dan `(userId, categoryId, occurredOn)`.
+- Batas: `occurredOn` ≥ `2000-01-01` dan ≤ hari ini pengguna + 1 (toleransi jam perangkat, A-22).
+
+### D-29 — Pemasukan tanpa kategori (K-8; BERLAKU, mengubah D-09)
+Semua kategori bawaan bertipe pengeluaran (D-23), jadi pemasukan **tidak berkategori**. Constraint transaksi menjadi:
+- `amount > 0`.
+- `transfer` ⇔ `toAccountId` ada; `toAccountId ≠ accountId`; kategori null; source `manual`.
+- `expense` dengan source `manual` ⇒ `categoryId` wajib.
+- `income` ⇒ `categoryId` null.
+- `source = 'adjustment'` (D-10) ⇒ type income/expense, `categoryId` dan `toAccountId` null.
+Pemasukan hanya mengubah saldo akun, tidak memengaruhi P (D-08) maupun U. Laporan pemasukan per sumber tidak diminta MVP; jika kelak dibutuhkan, `kind = 'income'` (opsi (b) K-8) adalah jalurnya.
+
+### D-30 — FK transaksi `NO ACTION`, cascade hapus akun tetap utuh (B5; BERLAKU)
+- `transactions.accountId`, `toAccountId`, dan `categoryId` merujuk `accounts`/`categories` dengan `ON DELETE NO ACTION`. Akun atau kategori yang masih dirujuk **termasuk tombstone** (A-23) tidak bisa dihapus (23503); `DELETE /accounts/:id` memetakannya ke 409 `accountHasTransactions` (F04-5), dan balapan dengan insert transaksi juga ditangkap service.
+- `transactions.userId` dan `sync_receipts.userId` tetap `ON DELETE CASCADE` ke `users` (D-15, D-20). `sync_receipts.transactionId` → `transactions` `ON DELETE CASCADE`.
+- `NO ACTION` dipilih (bukan `RESTRICT`) karena diperiksa di akhir statement: `DELETE FROM users` yang meng-cascade ke `accounts` dan `transactions` sekaligus tidak boleh gagal oleh urutan cascade. Percobaan manual pada Postgres lokal dengan dua urutan pembuatan FK tidak mereproduksi kegagalan, baik untuk `RESTRICT` maupun `NO ACTION`, jadi kekhawatiran awal belum terbukti dan `NO ACTION` dipertahankan sebagai pilihan paling aman.
+- Dibuktikan e2e `test/account-deletion.e2e-spec.ts` (pengguna dengan akun, kategori, pengeluaran, pemasukan, transfer, penyesuaian, tombstone, dan receipt: hapus akun langsung gagal 23503, `DELETE /me` menghapus semua baris dan data pengguna lain utuh) serta `test/transactions-schema.e2e-spec.ts`.
+- Aturan baku D-15/D-20 tidak berubah: setiap tabel milik pengguna tetap cascade sampai `users`.
+
+### D-31 — S terkunci per periode (K-6; BERLAKU, penjelas D-04)
+Menghitung S live dari `savedAmount` membuat setoran di tengah periode menurunkan S, menaikkan F dan B_h, sehingga tabungan **terhitung ganda**. Maka:
+- `budgets.savingsTarget` = S, diisi saat periode dibuat dari `savingsNeed(...)` target tabungan utama dengan `savedAmount` saat itu, dan dikunci untuk periode tersebut.
+- S dihitung ulang **hanya** saat definisi target berubah: buat, hapus, arsip, ganti utama, `targetAmount`, atau `deadline`. Perubahan `savedAmount` tidak menghitung ulang S periode berjalan; berlaku di periode berikutnya.
+- F = `flexibleFund({ income, fixedTotal, primaryGoal })` dengan `primaryGoal` tabungan = `{ monthlyNeed: savingsTarget }`; batas belanja = `{ cap: targetAmount }`.
+
+### D-32 — Periode anggaran eksplisit (K-5; BERLAKU, melengkapi D-06)
+- `budgets` menyimpan `periodStart` dan `periodEnd`. Anggaran pertama memakai `periodFor({ today, periodStartDay })`; berikutnya `periodAfter({ previousEnd, periodStartDay })`, atau `periodFor` bila pengguna absen melewati periode itu.
+- Ganti `periodStartDay` **tidak** mengubah periode berjalan: berlaku mulai periode berikutnya, dengan periode transisi 1–31 hari (A-6). `N` dan `totalDays` berasal dari `periodProgress({ today, start, end })`.
+- `periodAfter` dan `periodProgress` ditambahkan ke engine (D-07: kanonik di BE, disalin ke FE dengan fixture dan hash).
+- "Ganti zona waktu berlaku besok" (D-06) ditunda ke Sprint 3 bersama snapshot harian.
+
+### D-33 — Onboarding otomatis sekali, bisa dilewati (K-7; BERLAKU)
+Onboarding (F02) terbuka otomatis satu kali untuk pengguna tanpa anggaran. Setiap langkah bisa dilewati; kartu "lanjutkan" di Beranda tetap tampil sampai pemasukan terisi. Progres diturunkan dari data server; penanda "selesai/ditutup" disimpan per perangkat (A-29). Onboarding tidak memblokir pencatatan transaksi.
+
+### D-34 — Saldo awal tetap bisa diubah (K-9; BERLAKU)
+`openingBalance` boleh diubah setelah ada transaksi (A-5): saldo akun bergeser, transaksi lama tidak disentuh, dan U/B_h tidak terpengaruh. UI menyarankan "Koreksi saldo" (transaksi penyesuaian, D-10) sebagai jalur yang meninggalkan jejak.
+
+### D-35 — Transfer antar akun masuk Sprint 2 (K-10; BERLAKU)
+Transfer = **satu** transaksi `type = 'transfer'` (bukan pengeluaran dan pemasukan), tidak berkategori, tidak masuk U. Rumus saldo F04-4: `saldo = openingBalance + Σincome − Σexpense − Σtransfer(asal) + Σtransfer(tujuan)` atas baris `deletedAt IS NULL`; penyesuaian dihitung sebagai income/expense. BE dan FE penuh (form di layar Akun, bisa offline lewat outbox).
+
+### D-36 — Satu jalur tulis transaksi: sync (K-11; BERLAKU)
+Semua penulisan transaksi dari FE lewat outbox dan `POST /sync/transactions`, baik online maupun offline, sehingga perilakunya identik. REST `GET/POST/PATCH/DELETE /transactions` (PRD §10) **tidak dibuat** di Sprint 2; ditunda ke Sprint 4 saat laporan dan ekspor CSV (F10) membutuhkannya. FE membaca dari cermin lokal yang diisi `GET /sync/transactions`.
+
+### D-37 — Navigasi bawah lima slot (K-12; BERLAKU)
+Beranda · Riwayat · Anggaran · Target · Profil. Akun dan Kategori diakses dari Profil/Anggaran (lokasinya berubah dari Sprint 1).
+
+## H. Masih terbuka (butuh input)
 
 | ID | Butuh | Dampak jika belum ada |
 | --- | --- | --- |
