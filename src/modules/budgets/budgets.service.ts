@@ -152,21 +152,21 @@ export class BudgetsService {
     manager?: EntityManager,
   ): Promise<ResponseBudgetDto> {
     const em = manager ?? this.dataSource.manager;
-    const [fixedItems, allocations, goal] = await Promise.all([
-      em.find(BudgetFixedItem, {
-        where: { budgetId: budget.id, userId },
-        order: {
-          dueDay: { direction: 'ASC', nulls: 'LAST' },
-          name: 'ASC',
-          id: 'ASC',
-        },
-      }),
-      em.find(CategoryAllocation, {
-        where: { budgetId: budget.id, userId },
-        order: { categoryId: 'ASC' },
-      }),
-      this.findPrimaryGoal(em, userId),
-    ]);
+    // Berurutan: `manager` transaksi memakai satu koneksi pg, dan query paralel pada koneksi
+    // yang sama dilarang (deprecated, error di pg 9).
+    const fixedItems = await em.find(BudgetFixedItem, {
+      where: { budgetId: budget.id, userId },
+      order: {
+        dueDay: { direction: 'ASC', nulls: 'LAST' },
+        name: 'ASC',
+        id: 'ASC',
+      },
+    });
+    const allocations = await em.find(CategoryAllocation, {
+      where: { budgetId: budget.id, userId },
+      order: { categoryId: 'ASC' },
+    });
+    const goal = await this.findPrimaryGoal(em, userId);
 
     const allocationTotal = allocations.reduce((sum, a) => sum + a.amount, 0);
     let fund: number | null = null;

@@ -11,7 +11,7 @@ import { GoalType } from 'src/modules/goals/enums/goal-type.enum';
 import { User } from 'src/modules/users/entities/user.entity';
 import request from 'supertest';
 import { App } from 'supertest/types';
-import { DataSource } from 'typeorm';
+import { DataSource, EntityManager } from 'typeorm';
 import { createTestApp } from './utils/app';
 import { signAccessToken } from './utils/auth';
 import { createAccount, createCategory, createUser } from './utils/factories';
@@ -923,6 +923,63 @@ describe('Anggaran F02 (e2e)', () => {
         primaryGoalId: null,
         flexibleFund: 8_000_000,
       });
+    });
+
+    it('toDto dengan manager transaksi tidak menjalankan query paralel pada satu koneksi', async () => {
+      const { user } = await newUser();
+      const budget = await createBudget(ds, {
+        userId: user.id,
+        income: 100,
+      });
+      await createFixedItem(ds, { userId: user.id, budgetId: budget.id });
+
+      type Callback = (...result: unknown[]) => void;
+      type PgClient = { query: (...args: unknown[]) => unknown };
+      const isCallback = (value: unknown): value is Callback =>
+        typeof value === 'function';
+      /** Jumlah query yang sedang berjalan bersamaan pada koneksi transaksi (maks) dan total query. */
+      const measure = (run: (m: EntityManager) => Promise<unknown>) =>
+        ds.transaction(async (m) => {
+          // `connect()` bertipe `any`; yang dipakai hanya `query` milik koneksi pg.
+          const client = (await m.queryRunner!.connect()) as PgClient;
+          const original = client.query.bind(client);
+          let inFlight = 0;
+          let max = 0;
+          let total = 0;
+          client.query = (...args: unknown[]) => {
+            total++;
+            max = Math.max(max, ++inFlight);
+            const done = args.at(-1);
+            if (isCallback(done)) {
+              return original(...args.slice(0, -1), (...result: unknown[]) => {
+                inFlight--;
+                done(...result);
+              });
+            }
+            const pending = original(...args) as Promise<unknown>;
+            const release = () => void inFlight--;
+            void pending.then(release, release);
+            return pending;
+          };
+          try {
+            await run(m);
+          } finally {
+            client.query = original;
+          }
+          return { max, total };
+        });
+
+      // Kontrol: pengukur memang mendeteksi query paralel pada koneksi yang sama.
+      const parallel = await measure((m) =>
+        Promise.all([m.find(Goal), m.find(Goal)]),
+      );
+      expect(parallel.max).toBe(2);
+
+      const sequential = await measure((m) =>
+        service.toDto(user.id, budget, m),
+      );
+      expect(sequential.total).toBeGreaterThanOrEqual(3);
+      expect(sequential.max).toBe(1);
     });
 
     it('toDto hanya membaca butir dan jatah milik pengguna yang diminta', async () => {
