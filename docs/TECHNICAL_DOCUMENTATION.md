@@ -23,7 +23,7 @@ src/
     categories/  # F06 kategori: CRUD tanpa DELETE, arsip via PATCH, seedDefaults (S1-BE-5)
     accounts/    # F04 akun/dompet: CRUD, arsip via PATCH (S1-BE-6); saldo F04-4 dan DELETE /accounts/:id (S2-BE-6, §8.2)
     transactions/ # F05: entitas + enum (S2-BE-2, §7.7); TransactionWriter dan flexibleSpent (S2-BE-4, §8.4); tanpa controller
-    sync/        # entitas SyncReceipt (S2-BE-2, §7.8); modul dan endpoint menyusul di S2-BE-5
+    sync/        # entitas SyncReceipt (S2-BE-2, §7.8); POST/GET /sync/transactions (S2-BE-5, §8.6)
     budgets/     # entitas perencanaan (S2-BE-3, §7.9 s.d. §7.10); GET/PUT /budgets/current (S2-BE-7, §8.5)
     goals/       # entitas Goal (S2-BE-3, §7.11); service dan endpoint menyusul di S2-BE-8
   shared/
@@ -677,6 +677,38 @@ Validasi kombinasi mencerminkan CHECK di §7.7, jadi pelanggaran selalu menjadi 
 **Antarmuka internal (dibekukan, §3.8).** `findCurrent(userId, manager?) → Budget | null` (lazy), `ensureCurrent(userId, manager) → Budget` (membuat anggaran pertama bila belum ada), `toDto(userId, budget, manager?) → BudgetDto` (parameter `manager` opsional ditambahkan di akhir), `recomputeSavingsTarget(userId, manager) → void`. Tanpa `manager`, `findCurrent` membaca dengan koneksi biasa dan hanya membuka transaksi bila harus menyalin periode.
 
 **Uji.** `test/budgets.e2e-spec.ts` memalsukan hanya `Date` (`jest.useFakeTimers({ now, doNotFake: [...] })`: 2027-03-15 12:00 WIB) dan menggeser periode lewat `UPDATE budgets` untuk skenario salin, absen, dan periode transisi.
+
+### 8.6 Sinkron `POST/GET /sync/transactions` (F05-6, NFR-REL, D-14, D-16, D-17, D-27, D-36, S2-BE-5)
+`SyncModule` (`src/modules/sync/`, mengimpor `TransactionsModule`) adalah **satu-satunya jalur tulis transaksi** (K-11, D-36). Penulisan dan validasi per operasi tetap di `TransactionWriter` (§8.4); modul ini menambah tiga hal: kunci per pengguna, idempotensi (`sync_receipts`, §7.8), dan kursor pull. Model data: §7.7, §7.8.
+
+| Rute | Perilaku |
+| --- | --- |
+| `POST /sync/transactions` | Body `{ operations: SyncOperation[] }` (1–100). `200 {data: SyncResultDto[]}`: satu hasil per operasi, **urutan = urutan permintaan**. Bukan 201. |
+| `GET /sync/transactions?cursor=&limit=` | `200 {data: TransactionDto[], meta: {nextCursor, hasMore}}`, baris diurutkan `syncSeq` ASC **termasuk tombstone** (`deletedAt` terisi). Hanya baris milik pemanggil. |
+
+**Validasi amplop (push).** `PushSyncDto` hanya memeriksa `operations`: `isArray`, `arrayMinSize` (1), `arrayMaxSize` (100) → 400 dengan `attr: operations`; properti lain di body → 400 `whitelistValidation`. Isi tiap operasi **sengaja tanpa `ValidateNested`/whitelist bersarang**: operasi yang rusak harus menjadi `rejected` miliknya sendiri (D-27), bukan 400 yang menolak seluruh batch lalu membuat antrean klien macet selamanya. Validasi per operasi dikerjakan `parseSyncOperation`/`TransactionWriter`. Elemen yang bukan objek (`null`, string, `{}`) → `rejected`.
+
+**Pemrosesan push (`SyncService.push`).** Operasi diproses **berurutan** (bukan paralel), masing-masing dalam `dataSource.transaction` sendiri; batch **tidak atomik** dan galat tak terduga (500) di tengah batch tidak membatalkan operasi sebelumnya (klien mengirim ulang, sisanya dibalas `duplicate`). Per operasi, dalam transaksi itu:
+1. `lockUserWrites(manager, userId)` (§3.4). Kunci dipegang **sebelum** cek receipt.
+2. Cek `sync_receipts(userId, clientId)`. Ada → `replay` (di bawah), writer tidak dipanggil.
+3. `TransactionWriter.apply` → status + baris + errors.
+4. Simpan receipt `{userId, clientId, transactionId, status, errors}` (hasil **awal**). Hanya bila `clientId` berupa UUID; operasi tanpa `clientId` valid tetap `rejected` tanpa receipt.
+
+Mengapa kunci sebelum cek receipt: dua push serentak yang membawa `clientId` sama (klien mencoba ulang saat balasan pertama belum sampai) tidak bisa sama-sama lolos cek; yang kedua menunggu, lalu melihat receipt → `duplicate`. Tanpa itu keduanya jalan ke writer dan yang kalah mendapat `conflict` palsu. Tidak ada `INSERT … ON CONFLICT` untuk receipt: unik `(userId, clientId)` hanya jaring pengaman, kunci yang menjamin.
+
+**Replay (K-3).** Receipt ada → hasil awal `created`/`updated`/`deleted` dibalas `duplicate`; `conflict` dan `rejected` **diulang apa adanya** (`rejected` beserta `errors` tersimpan). Baris `transaction` selalu **keadaan server terkini** milik pengguna (dibaca ulang lewat `receipt.transactionId` + `userId`, termasuk tombstone), bukan salinan saat itu; receipt tanpa baris → `null`. Konsekuensi: operasi yang pernah `rejected`/`conflict` tidak pernah diterapkan belakangan walau keadaan server sudah berubah (klien membuat operasi baru), dan update yang sudah `updated` tidak diterapkan dua kali walau versi sudah maju. `clientId` ganda dalam satu batch diperlakukan sama (yang kedua `duplicate`; `id`-nya tidak dibuat). `clientId` yang sama milik pengguna lain tidak berhubungan (receipt per pengguna), tidak membocorkan hasil.
+
+**Hasil per operasi (`ResponseSyncResultDto`).** `{clientId, id, status, transaction, errors}`. `clientId`/`id` adalah nilai dari operasi apa adanya; bila bukan string (operasi sangat rusak) → `''`. `errors` hanya terisi untuk `rejected`. Operasi atas `id` milik pengguna lain → `rejected` (`idConflict` untuk create, `notFound` untuk update/hapus) dengan `transaction: null`, tanpa mengungkap bahwa baris itu ada.
+
+**Pengguna terhapus (D-20).** Access token masih berlaku sesudah akun dihapus. Writer melempar 401 `tokenInvalid` bila operasi lolos validasi struktur; operasi rusak yang akan menyimpan receipt ditolak FK `userId` (23503) dan dipetakan ke 401 `tokenInvalid` yang sama (bukan 500). Transaksi DB operasi itu dibatalkan.
+
+**Pull (`SyncService.pull`).**
+- `syncSeq > cursor` untuk `userId`, `withDeleted`, `ORDER BY syncSeq ASC LIMIT limit`. `limit` 1–500 (default 200; di luar itu 400 pada `limit`).
+- `cursor` opsional; kosong (`?cursor=`) = dari awal. Pola `^(0|[1-9]\d{0,17})$` (keluaran server, muat di `bigint`), selain itu 400 `cursorInvalid` (`attr: cursor`; kode dari `ValidateBy` bernama `cursorInvalid`, bukan `matches`). FE membuang kursor dan menarik ulang dari awal pada kode ini.
+- `nextCursor` = `syncSeq` baris terakhir sebagai string; halaman kosong → kursor masukan, atau `'0'` bila tanpa kursor. `hasMore` = jumlah baris = `limit` (bisa menghasilkan satu halaman kosong terakhir; klien berhenti pada halaman kosong).
+- Pull **tanpa kunci**. Aman karena commit per pengguna berurutan sama dengan `syncSeq` (kunci di push): baris dengan `syncSeq` n hanya terlihat setelah semua baris `syncSeq` < n milik pengguna itu commit, jadi kursor yang sudah melewati n tidak pernah mendahului baris yang belum commit. Baris yang diubah/dihapus muncul sekali, di posisi `syncSeq` terbarunya. Celah `syncSeq` (nextval yang dibatalkan) tidak memengaruhi apa pun.
+
+**Uji (`test/sync.e2e-spec.ts`, 47 tes).** Setiap status; urutan hasil dengan operasi rusak di tengah (string, `null`, `{}`, id bukan UUID); batch dikirim ulang → semua `duplicate` tanpa pergeseran `version`/`syncSeq` dan jumlah baris/receipt tetap; update dikirim ulang setelah perubahan lain; receipt `rejected` dan `conflict` tidak diterapkan belakangan; `clientId` ganda di satu batch; `baseVersion` basi dan di depan; hapus menang (termasuk `baseVersion` cocok); edit vs hapus; hapus idempoten; batas 100/101/0 dan amplop; **dua push serentak** dengan batch sama (tiap operasi `created` tepat sekali) dan berbeda (`syncSeq` unik, pull berhalaman lengkap dan berurutan); create `id` sama serentak dari dua perangkat; **pull tidak melihat baris sebelum commit yang di depannya** (satu transaksi menahan kunci setelah mengambil `syncSeq`, push kedua antre di kunci dibuktikan lewat `pg_locks`, pull di antaranya kosong, setelah commit urutan benar); pengguna berbeda tidak saling memblokir; tombstone di pull; `cursorInvalid` dan `limit`; isolasi pengguna (pull, `id`, `clientId`, akun milik orang lain); 401 tanpa token dan token pengguna terhapus. Mutasi yang dicoba untuk memastikan tes menangkap bug: menghapus `lockUserWrites` dari push (2 tes gagal) dan membalas semua receipt sebagai `duplicate` (4 tes gagal).
 
 ## 9. Selisih dokumentasi API (Scalar `/api/iqro`) vs kontrak §2 breakdown (S1-BE-9)
 Dokumen OpenAPI dihasilkan dari kode (`SwaggerModule.createDocument`) dan dibandingkan dengan kontrak §2 Sprint 1. **Semua 12 baris endpoint (15 operasi) ada dan perilakunya sesuai kontrak** (diuji e2e). Selisih di bawah hanya di **dokumentasi** Scalar, bukan perilaku runtime, kecuali dicatat lain. Kolom "Status": `diperbaiki` = sudah dibereskan di S1-BE-9; `terbuka` = file milik subtask lain/`src/common`, dilaporkan ke tech lead.
