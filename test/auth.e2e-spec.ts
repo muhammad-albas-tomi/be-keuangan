@@ -354,6 +354,33 @@ describe('Auth: register, login, refresh, logout (e2e)', () => {
       expect((await refresh(otherSession)).status).toBe(200);
     });
 
+    it('dua refresh serentak dengan cookie sama → satu 200, satu refreshTokenReused, family dicabut', async () => {
+      const user = await userWithPassword();
+      const token = await loginToken(user);
+      const { familyId } = await tokenRow(token);
+
+      const responses = await Promise.all([refresh(token), refresh(token)]);
+
+      // Yang kalah selalu melihat token sudah dicabut (baca setelah commit, atau UPDATE bersyarat
+      // 0 baris setelah menunggu kunci baris) → reuse; tidak mungkin keduanya 200.
+      const winner = responses.find((res) => res.status === 200);
+      const loser = responses.find((res) => res.status !== 200);
+      expect(winner).toBeDefined();
+      expect(loser).toBeDefined();
+      expectClientError(loser!, 401, 'refreshTokenReused');
+      expectCookieCleared(loser!);
+
+      const family = await ds.getRepository(RefreshToken).findBy({ familyId });
+      expect(family).toHaveLength(2);
+      expect(family.every((row) => row.revokedAt !== null)).toBe(true);
+      // Token yang diterbitkan untuk pemenang ikut mati bersama family.
+      expectClientError(
+        await refresh(refreshCookieOf(winner!).value),
+        401,
+        'refreshTokenReused',
+      );
+    });
+
     it.each([
       ['tanpa cookie', undefined],
       ['cookie rusak', 'bukan-token'],
