@@ -26,7 +26,7 @@ src/
     sync/        # entitas SyncReceipt (S2-BE-2, §7.8); POST/GET /sync/transactions (S2-BE-5, §8.6)
     allocations/ # F06 amplop: PUT jatah dan POST pindah di budgets/current/allocations (S2-BE-9, §8.7)
     budgets/     # entitas perencanaan (S2-BE-3, §7.9 s.d. §7.10); GET/PUT /budgets/current (S2-BE-7, §8.5)
-    goals/       # entitas Goal (S2-BE-3, §7.11); service dan endpoint menyusul di S2-BE-8
+    goals/       # entitas Goal (S2-BE-3, §7.11); CRUD target, aturan utama, BR-5, kemajuan (S2-BE-8, §8.8)
   shared/
     budget-engine/  # engine batas harian (kanonik, D-07)
 scripts/
@@ -738,6 +738,45 @@ Setiap tulis berjalan dalam satu `dataSource.transaction`: (1) `lockUserWrites(m
 
 ### Uji
 `test/allocations.e2e-spec.ts` (jam dibekukan seperti `budgets.e2e-spec.ts`): Σ = F tepat vs +1, F negatif, income null, kategori tetap, IDOR (PUT dan move, kedua sisi), validasi body/param, `overAllocated` setelah `PUT /budgets/current` menurunkan income, salin periode lazy sebelum tulis, serta balapan dua PUT / dua pindah serentak (tepat satu lolos).
+
+### 8.8 Target `GET/POST /goals`, `PATCH/DELETE /goals/:id` (F03, D-03, D-04, D-12, D-31, S2-BE-8)
+
+`GoalsModule` (`src/modules/goals/`) didaftarkan di `AppModule` oleh S2-BE-5. Modul mengimpor `BudgetsModule` (`recomputeSavingsTarget`, `findCurrent`) dan `TransactionsModule` (`flexibleSpent`). Entitas: §7.11. `GoalsService extends UserScopedService<Goal>`; penulisan lewat `EntityManager` dalam satu transaksi.
+
+| Rute | Perilaku |
+| --- | --- |
+| `GET /goals` | `status=active\|archived\|all` (default `active`), `page`/`limit`/`isPaginate`/`orderBy` (`createdAt`, `name`; default `createdAt:DESC`). `200 {data: GoalDto[], meta}`. `search`/`withDeleted`/`onlyDeleted` → 400 `whitelistValidation`. |
+| `POST /goals` | Body `{ type, name, targetAmount, savedAmount?, deadline?, isPrimary? }`. `201 {data: GoalDto}`. |
+| `PATCH /goals/:id` | Body `{ name?, targetAmount?, savedAmount?, deadline?, isPrimary?: true, archived?: boolean }` (`type` tidak bisa diubah). `200 {data: GoalDto}`. |
+| `DELETE /goals/:id` | Hapus permanen (bukan arsip). `204`. |
+
+### Aturan
+- **Maks 3 aktif** (`archivedAt IS NULL`): POST dan buka arsip (`archived: false`) di atas batas → 409 `goalLimitReached` (`attr: goals`). Arsip tidak dihitung.
+- **Tepat satu utama** di antara yang aktif (D-12):
+  - target aktif pertama otomatis utama (walau `isPrimary: false`);
+  - `isPrimary: true` (POST atau PATCH) **menurunkan yang lama dulu, baru menaikkan yang baru**, dalam satu transaksi (kalau tidak `UQ_goals_user_primary` → 23505); `isPrimary: false` pada PATCH → 400 `isIn`;
+  - utama diarsip atau dihapus → target aktif tertua (`createdAt ASC, id ASC`) dinaikkan; tidak ada lagi → tanpa utama;
+  - arsip menurunkan `isPrimary` target itu; membuka arsip tanpa target aktif lain menjadikannya utama, selain itu non-utama (kecuali `isPrimary: true` bersamaan); `archived: true` + `isPrimary: true` → 400 `goalArchived` (`attr: isPrimary`).
+- **Serialisasi:** semua penulisan memegang `lockUserWrites(manager, userId)`, sehingga POST serentak tidak melewati batas 3 dan penggantian utama serentak tidak bertabrakan.
+- **S (D-31, K-6):** `BudgetsService.recomputeSavingsTarget(userId, manager)` dipanggil di transaksi yang sama hanya saat **definisi target utama** berubah: buat target yang menjadi utama, ganti utama, arsip/buka arsip/hapus yang mengubah utama, atau `targetAmount`/`deadline` target utama **berubah nilainya**. Mengirim ulang formulir utuh dengan nilai sama, `savedAmount` saja, atau mengubah target non-utama **tidak** menghitung ulang S.
+- **BR-5 (A-20):** untuk target tabungan, `savingsNeed` (engine) dibandingkan dengan P − T lewat `flexibleFund` (`rejected`, `maxRealistic`) dari anggaran berjalan. Dicek saat: buat, `targetAmount`/`deadline` berubah, dan buka arsip. Tidak dicek saat `savedAmount` saja yang berubah, untuk batas belanja, atau bila `income` null/anggaran belum ada. Gagal → 400 `goalUnrealistic`, `attr: targetAmount`, `detail` memuat `maxRealistic: <angka>`.
+- **Validasi lintas field (§3.6):**
+  - `deadline`: `YYYY-MM-DD` valid ≥ 2000-01-01 (`isDateString`/`matches`/`minDate`). Tabungan wajib (`isNotEmpty`, `attr: deadline`; PATCH `null` juga ditolak). Batas belanja tidak boleh punya (`deadlineNotAllowed`, kode baru, di luar §3.7).
+  - `deadline` < hari ini (zona waktu pengguna) → 400 `deadlineInPast`. Pada PATCH hanya bila nilai `deadline` berubah, jadi target yang tenggatnya sudah lewat tetap bisa diganti namanya (D-04: `monthsLeft = 1`).
+  - batas belanja: `savedAmount` ≠ 0 → 400 `savedAmountNotAllowed`.
+- `startSavedAmount` = `savedAmount` saat dibuat. `savedAmount` dikoreksi turun di bawahnya → `startSavedAmount` dijepit ke nilai baru (setoran tidak negatif).
+
+### Nilai turunan `GoalDto` (F03-2, F03-4)
+- `monthlyNeed` (tabungan): `savingsNeed(...)` hari ini dengan `savedAmount` terkini (**bukan** S terkunci); batas belanja `null`.
+- `progressPercent`: tabungan `min(100, floor(saved·100/target))`; batas belanja `floor(U periode·100/C)` (A-27, boleh > 100). Hitung dengan `bigint` (aman sampai MAX_SAFE_INTEGER). U periode = `flexibleSpent` (U_prev + s) untuk periode anggaran berjalan (`BudgetsService.findCurrent`, atau `periodFor` bila belum ada anggaran). Hanya dihitung bila ada target batas belanja di hasil.
+- `estimatedDate` (A-19, `goal-progress.ts`, hanya target tabungan aktif):
+  - laju = `(saved − startSavedAmount)` / jumlah periode **penuh** yang sudah berakhir sejak dibuat (periode tempat dibuat tidak penuh kecuali dibuat di hari pertamanya; periode berjalan belum penuh);
+  - perkiraan = akhir periode ke-`ceil(sisa / laju)` (ke-1 = periode berjalan) lewat `periodAfter`;
+  - `null` bila belum ada periode penuh, belum ada setoran, atau > 1200 periode; sudah tercapai (`saved ≥ target`) → hari ini; target diarsip → `null`.
+  - Periode dihitung dengan `periodStartDay` pengguna saat ini (riwayat perubahan hari mulai tidak dilacak).
+
+### Uji
+`test/goals.e2e-spec.ts` (66 kasus; jam `Date` dibekukan 2027-03-15 12:00 WIB, anggaran lewat rute `/budgets/current` dari `BudgetsModule` yang ikut ter-impor) dan `src/modules/goals/goal-progress.spec.ts` (kemajuan, `estimateSavingsDate`).
 
 ## 9. Selisih dokumentasi API (Scalar `/api/iqro`) vs kontrak §2 breakdown (S1-BE-9)
 Dokumen OpenAPI dihasilkan dari kode (`SwaggerModule.createDocument`) dan dibandingkan dengan kontrak §2 Sprint 1. **Semua 12 baris endpoint (15 operasi) ada dan perilakunya sesuai kontrak** (diuji e2e). Selisih di bawah hanya di **dokumentasi** Scalar, bukan perilaku runtime, kecuali dicatat lain. Kolom "Status": `diperbaiki` = sudah dibereskan di S1-BE-9; `terbuka` = file milik subtask lain/`src/common`, dilaporkan ke tech lead.

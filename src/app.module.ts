@@ -9,6 +9,7 @@ import { AuthCoreModule } from './modules/auth/auth-core.module';
 import { AuthModule } from './modules/auth/auth.module';
 import { BudgetsModule } from './modules/budgets/budgets.module';
 import { CategoriesModule } from './modules/categories/categories.module';
+import { GoalsModule } from './modules/goals/goals.module';
 import { SyncModule } from './modules/sync/sync.module';
 import { TransactionsModule } from './modules/transactions/transactions.module';
 import { UsersModule } from './modules/users/users.module';
@@ -27,6 +28,7 @@ import { UsersModule } from './modules/users/users.module';
     CategoriesModule,
     TransactionsModule,
     BudgetsModule,
+    GoalsModule,
     AllocationsModule,
     SyncModule,
   ],
