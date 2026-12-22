@@ -30,15 +30,24 @@ export class BaseSuccessResponse<TData> {
   }
 }
 
+/** Data terstruktur pendamping satu error (mis. `{ maxRealistic }`); klien tidak mem-parse `detail`. */
+export type ErrorMeta = Record<string, number | string>;
+
 export class BaseExceptionResponse {
   code: string;
   detail: string;
   attr: string | null;
+  /**
+   * Opsional dan aditif: key hanya ada bila error membawanya (bukan `null`). `declare` supaya
+   * class field ES2022 tidak membuat key `meta: undefined` di setiap instans.
+   */
+  declare meta?: ErrorMeta;
 
-  constructor(code: string, detail: string, attr?: string) {
+  constructor(code: string, detail: string, attr?: string, meta?: ErrorMeta) {
     this.code = code;
     this.detail = detail;
     this.attr = attr ? attr : null;
+    if (meta) this.meta = meta;
   }
 }
 

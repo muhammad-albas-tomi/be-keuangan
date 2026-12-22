@@ -10,7 +10,7 @@ import { User } from 'src/modules/users/entities/user.entity';
 import { toLocalDate } from 'src/shared/budget-engine/budget-engine';
 import request from 'supertest';
 import { App } from 'supertest/types';
-import { DataSource } from 'typeorm';
+import { DataSource, DeepPartial } from 'typeorm';
 import { createTestApp } from './utils/app';
 import { signAccessToken } from './utils/auth';
 import { createAccount, createCategory, createUser } from './utils/factories';
@@ -20,6 +20,7 @@ interface TransactionBody {
   clientId: string;
   accountId: string;
   amount: number;
+  occurredAt: string;
   version: number;
   deletedAt: string | null;
   note: string | null;
@@ -139,8 +140,8 @@ describe('Sinkron transaksi F05-6 (e2e)', () => {
   const countReceipts = (userId: string) =>
     ds.getRepository(SyncReceipt).count({ where: { userId } });
 
-  async function seed() {
-    const user = await createUser(ds);
+  async function seed(userOverrides: DeepPartial<User> = {}) {
+    const user = await createUser(ds, userOverrides);
     const account = await createAccount(ds, user.id);
     const category = await createCategory(ds, user.id);
     const today = toLocalDate({
@@ -681,6 +682,88 @@ describe('Sinkron transaksi F05-6 (e2e)', () => {
         release();
         await hold;
       }
+    });
+  });
+
+  describe('occurredAt respons ber-offset zona pengguna (users.timezone)', () => {
+    it.each([
+      // Asia/Jakarta: masukan +07:00 dan -05:00 (instan sama) sama-sama kembali +07:00.
+      [
+        'Asia/Jakarta',
+        '2026-12-21T12:30:00+07:00',
+        '2026-12-21T12:30:00.000+07:00',
+      ],
+      [
+        'Asia/Jakarta',
+        '2026-12-21T00:30:00-05:00',
+        '2026-12-21T12:30:00.000+07:00',
+      ],
+      ['Asia/Jakarta', '2026-12-21T17:00:00Z', '2026-12-22T00:00:00.000+07:00'],
+      [
+        'Asia/Makassar',
+        '2026-12-21T12:30:00+07:00',
+        '2026-12-21T13:30:00.000+08:00',
+      ],
+      ['Asia/Kolkata', '2026-12-21T05:30:00Z', '2026-12-21T11:00:00.000+05:30'],
+      // DST: offset zona pada instan itu, bukan offset saat ini.
+      [
+        'America/New_York',
+        '2026-12-21T12:30:00+07:00',
+        '2026-12-21T00:30:00.000-05:00',
+      ],
+      [
+        'America/New_York',
+        '2026-07-01T12:00:00Z',
+        '2026-07-01T08:00:00.000-04:00',
+      ],
+    ])(
+      '%s: masukan %s → %s di push, replay, dan pull (instan sama)',
+      async (timezone, input, expected) => {
+        const { auth, create } = await seed({ timezone });
+        const operation = create({ occurredAt: input });
+
+        const [pushed] = await pushOk(auth, [operation]);
+        const [replayed] = await pushOk(auth, [operation]);
+        const { data } = await pullOk(auth);
+
+        expect(pushed.status).toBe('created');
+        expect(replayed.status).toBe('duplicate');
+        expect([
+          pushed.transaction?.occurredAt,
+          replayed.transaction?.occurredAt,
+          data[0].occurredAt,
+        ]).toEqual([expected, expected, expected]);
+        expect(Date.parse(expected)).toBe(Date.parse(input));
+      },
+    );
+
+    it('instan tersimpan tidak berubah; ganti zona profil hanya mengganti offset respons', async () => {
+      const ctx = await seed();
+      const operation = ctx.create({ occurredAt: '2026-12-21T00:30:00-05:00' });
+      await pushOk(ctx.auth, [operation]);
+      expect((await rowOf(operation.id)).occurredAt.toISOString()).toBe(
+        '2026-12-21T05:30:00.000Z',
+      );
+
+      await ds
+        .getRepository(User)
+        .update({ id: ctx.user.id }, { timezone: 'Asia/Jayapura' });
+      const [row] = (await pullOk(ctx.auth)).data;
+
+      expect(row.occurredAt).toBe('2026-12-21T14:30:00.000+09:00');
+    });
+
+    it('token milik pengguna yang sudah dihapus → pull 401 tokenInvalid', async () => {
+      const response = await pull(
+        authOf({
+          id: randomUUID(),
+          email: `ghost_${randomUUID()}@example.test`,
+        }),
+      ).expect(401);
+
+      expect(errorsOf(response)).toEqual([
+        expect.objectContaining({ code: 'tokenInvalid' }),
+      ]);
     });
   });
 

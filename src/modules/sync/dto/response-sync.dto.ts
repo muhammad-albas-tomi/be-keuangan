@@ -1,4 +1,5 @@
-import { ApiProperty } from '@nestjs/swagger';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import type { ErrorMeta } from 'src/common/bases/base.response';
 import { Expose, Type } from 'class-transformer';
 import { ResponseTransactionDto } from 'src/modules/transactions/dto/response-transaction.dto';
 import {
@@ -18,6 +19,16 @@ export class ResponseSyncErrorDto {
   @ApiProperty({ type: String, nullable: true, example: 'accountId' })
   @Expose()
   attr: string | null;
+
+  @ApiPropertyOptional({
+    type: 'object',
+    additionalProperties: { oneOf: [{ type: 'number' }, { type: 'string' }] },
+    description:
+      'Data terstruktur pendamping error; key hanya ada bila error membawanya (mis. `goalUnrealistic` → `{ maxRealistic }`). Saat ini tidak ada error sinkron yang memakainya. Jangan mem-parse `detail`.',
+    example: { maxRealistic: 5000000 },
+  })
+  @Expose()
+  meta?: ErrorMeta;
 }
 
 /** `SyncResultDto` kontrak §3.2: satu per operasi permintaan, dengan urutan yang sama. */

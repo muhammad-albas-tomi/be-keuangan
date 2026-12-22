@@ -40,11 +40,17 @@ interface BudgetBody {
   savingsTarget: number;
   primaryGoalId: string | null;
   flexibleFund: number | null;
+  maxRealistic: number | null;
 }
 
 interface ErrorBody {
   type: string;
-  errors: { code: string; detail: string; attr: string | null }[];
+  errors: {
+    code: string;
+    detail: string;
+    attr: string | null;
+    meta?: Record<string, number | string>;
+  }[];
 }
 
 const ANY_STRING: unknown = expect.any(String);
@@ -452,7 +458,7 @@ describe('Target F03 (e2e)', () => {
       return ctx;
     };
 
-    it('S > P − T → 400 goalUnrealistic pada targetAmount dengan maxRealistic di detail; tidak ada baris', async () => {
+    it('S > P − T → 400 goalUnrealistic pada targetAmount dengan meta.maxRealistic = BudgetDto.maxRealistic; tidak ada baris', async () => {
       const { user, auth } = await withBudget();
 
       const res = await post(auth, savings({ targetAmount: 20_000_010 }));
@@ -461,11 +467,47 @@ describe('Target F03 (e2e)', () => {
       expect(errorsOf(res)).toEqual([
         {
           code: 'goalUnrealistic',
-          detail: expect.stringContaining('maxRealistic: 2000000') as unknown,
+          detail: ANY_STRING,
           attr: 'targetAmount',
+          meta: { maxRealistic: 2_000_000 },
         },
       ]);
+      expect(errorsOf(res)[0].meta?.maxRealistic).toBe(
+        (await getBudget(auth)).maxRealistic,
+      );
       expect(await ds.getRepository(Goal).countBy({ userId: user.id })).toBe(0);
+    });
+
+    it('P − T negatif → meta.maxRealistic 0, sama dengan BudgetDto.maxRealistic', async () => {
+      const { auth } = await newUser();
+      const budget = await putBudget(auth, {
+        income: 1_000_000,
+        fixedItems: [
+          { name: 'Sewa', amount: 3_000_000, categoryId: null, dueDay: 1 },
+        ],
+      });
+      expect(budget.status).toBe(200);
+
+      const res = await post(auth, savings());
+
+      expect(res.status).toBe(400);
+      expect(errorsOf(res)[0]).toMatchObject({
+        code: 'goalUnrealistic',
+        meta: { maxRealistic: 0 },
+      });
+      expect((await getBudget(auth)).maxRealistic).toBe(0);
+    });
+
+    it('error 400 lain tidak membawa key `meta`', async () => {
+      const { auth } = await withBudget();
+
+      const res = await post(auth, savings({ deadline: '2020-01-01' }));
+
+      expect(res.status).toBe(400);
+      expect(errorsOf(res)).not.toHaveLength(0);
+      for (const error of errorsOf(res)) {
+        expect(error).not.toHaveProperty('meta');
+      }
     });
 
     it('batas tepat: S = P − T lolos', async () => {

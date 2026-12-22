@@ -75,7 +75,7 @@ export class GoalsController {
     'Membuat target. Target aktif pertama otomatis menjadi utama',
     {
       badRequest:
-        '`goalUnrealistic` (BR-5, `detail` memuat `maxRealistic`), `deadlineInPast`, `deadlineNotAllowed` (batas belanja bertenggat), `savedAmountNotAllowed`',
+        '`goalUnrealistic` (BR-5, `meta: { maxRealistic }` = nilai maksimum realistis, integer rupiah), `deadlineInPast`, `deadlineNotAllowed` (batas belanja bertenggat), `savedAmountNotAllowed`',
       conflict:
         '`goalLimitReached` (sudah 3 target aktif), `goalPrimaryConflict` (balapan target utama; coba lagi)',
     },
@@ -94,7 +94,7 @@ export class GoalsController {
     {
       errors: {
         badRequest:
-          '`goalUnrealistic`, `deadlineInPast`, `deadlineNotAllowed`, `savedAmountNotAllowed`, `goalArchived` (`archived: true` + `isPrimary: true`)',
+          '`goalUnrealistic` (`meta: { maxRealistic }`), `deadlineInPast`, `deadlineNotAllowed`, `savedAmountNotAllowed`, `goalArchived` (`archived: true` + `isPrimary: true`)',
         notFound: '`notFound`: target tidak ada atau milik pengguna lain',
         conflict:
           '`goalLimitReached` (buka arsip di atas 3 aktif), `goalPrimaryConflict` (balapan target utama; coba lagi)',

@@ -1,10 +1,12 @@
 import { Injectable } from '@nestjs/common';
 import { isUUID } from 'class-validator';
 import { BaseExceptionResponse } from 'src/common/bases/base.response';
+import { UnauthorizedException } from 'src/common/bases/exceptions/templates/unauthorized.exception';
 import { lockUserWrites } from 'src/common/database/user-lock';
 import { Transaction } from 'src/modules/transactions/entities/transaction.entity';
 import { TransactionWriter } from 'src/modules/transactions/transaction-writer.service';
 import { isPlainObject } from 'src/modules/transactions/validation';
+import { User } from 'src/modules/users/entities/user.entity';
 import { DataSource, EntityManager } from 'typeorm';
 import { SyncReceipt, SyncStatus } from './entities/sync-receipt.entity';
 
@@ -49,6 +51,24 @@ export class SyncService {
     private readonly dataSource: DataSource,
     private readonly writer: TransactionWriter,
   ) {}
+
+  /**
+   * `users.timezone` untuk `occurredAt` respons; dibaca sekali per request, bukan per baris.
+   * Pengguna tidak ada = token milik akun terhapus (D-20) → 401 `tokenInvalid`, sama dengan writer.
+   */
+  async timeZoneOf(userId: string): Promise<string> {
+    const user = await this.dataSource.getRepository(User).findOne({
+      select: { id: true, timezone: true },
+      where: { id: userId },
+    });
+    if (!user) {
+      throw new UnauthorizedException(
+        'tokenInvalid',
+        'Access token is invalid or expired.',
+      );
+    }
+    return user.timezone;
+  }
 
   /** Berurutan, bukan paralel: urutan hasil = urutan permintaan dan kunci pengguna sama. */
   async push(userId: string, operations: unknown[]): Promise<SyncResult[]> {

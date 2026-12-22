@@ -341,7 +341,7 @@ export class GoalsService extends UserScopedService<Goal> {
   /**
    * BR-5 (A-20): kebutuhan tabungan bulanan target tabungan tidak boleh melebihi P − T. Dilewati
    * bila `income` belum diisi. Memakai `savingsNeed` dan `flexibleFund` engine (`rejected`,
-   * `maxRealistic`).
+   * `maxRealistic`). `maxRealistic` dikirim di `meta` (kontrak); angka di `detail` hanya teks.
    */
   private async assertRealistic(
     manager: EntityManager,
@@ -364,10 +364,11 @@ export class GoalsService extends UserScopedService<Goal> {
     });
     if (rejected) {
       throw new BadRequestException([
-        validationError(
+        new BaseExceptionResponse(
           'goalUnrealistic',
           `Target butuh Rp${amount} per bulan, melebihi sisa pemasukan setelah tagihan tetap. maxRealistic: ${maxRealistic}`,
           'targetAmount',
+          { maxRealistic },
         ),
       ]);
     }

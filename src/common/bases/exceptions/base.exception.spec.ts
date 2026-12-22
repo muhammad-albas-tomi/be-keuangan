@@ -52,6 +52,30 @@ describe('AllExceptionFilter — 400 validationError', () => {
     expect(body).toMatchObject({ errors: [orderByError] });
   });
 
+  it('`meta` diteruskan apa adanya; error tanpa meta tidak punya key `meta` (bukan null)', () => {
+    const unrealistic = new BaseExceptionResponse(
+      'goalUnrealistic',
+      'Target tak realistis',
+      'targetAmount',
+      { maxRealistic: 2_000_000 },
+    );
+    const { body } = run(new BadRequestException([unrealistic, orderByError]));
+    // Bentuk kabel (JSON), bukan instans di memori.
+    const { errors } = JSON.parse(JSON.stringify(body)) as {
+      errors: object[];
+    };
+    const [withMeta, withoutMeta] = errors;
+
+    expect(withMeta).toEqual({
+      code: 'goalUnrealistic',
+      detail: 'Target tak realistis',
+      attr: 'targetAmount',
+      meta: { maxRealistic: 2_000_000 },
+    });
+    expect(withoutMeta).not.toHaveProperty('meta');
+    expect(orderByError).not.toHaveProperty('meta');
+  });
+
   it('memakai `message` array dari BadRequestException bawaan Nest (jalur pipe validasi)', () => {
     const { body } = run(new NestBadRequest([orderByError]));
 

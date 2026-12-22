@@ -7,6 +7,7 @@ import { TransactionType } from '../enums/transaction-type.enum';
  * `TransactionDto` kontrak §3.2. Pakai dengan
  * `plainToInstance(ResponseTransactionDto, transaction, { excludeExtraneousValues: true })`.
  * Berbeda dengan entitas, `deletedAt` ikut keluar: tombstone harus sampai ke klien (D-17).
+ * `occurredAt` diisi pemanggil dengan `zonedIsoFormatter(users.timezone)` (bukan `Date`).
  */
 export class ResponseTransactionDto {
   @ApiProperty({ format: 'uuid' })
@@ -45,9 +46,15 @@ export class ResponseTransactionDto {
   @Expose()
   occurredOn: string;
 
-  @ApiProperty({ type: String, format: 'date-time' })
+  @ApiProperty({
+    type: String,
+    format: 'date-time',
+    example: '2026-12-21T12:30:00.000+07:00',
+    description:
+      'Instan yang sama dengan masukan, ditulis dengan offset zona waktu profil pengguna (`users.timezone`) pada instan itu, bukan `Z` dan bukan offset perangkat asli.',
+  })
   @Expose()
-  occurredAt: Date;
+  occurredAt: string;
 
   @ApiProperty({ type: String, nullable: true })
   @Expose()

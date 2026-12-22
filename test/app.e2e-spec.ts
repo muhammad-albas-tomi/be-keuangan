@@ -255,8 +255,24 @@ describe('AppModule (smoke e2e)', () => {
       mentions('goalLimitReached', 'goalPrimaryConflict'),
     );
     expect(paths['/api/v1/goals']?.post?.responses['400']).toMatchObject(
-      mentions('goalUnrealistic'),
+      mentions('goalUnrealistic', 'meta', 'maxRealistic'),
     );
+    // `meta` item error opsional (aditif); `occurredAt` string ber-offset zona pengguna.
+    const syncError = schemas?.ResponseSyncErrorDto as {
+      properties: Record<string, unknown>;
+      required?: string[];
+    };
+    expect(syncError.properties.meta).toMatchObject({ type: 'object' });
+    expect(syncError.required ?? []).not.toContain('meta');
+    expect(schemas?.ResponseTransactionDto).toMatchObject({
+      properties: {
+        occurredAt: {
+          type: 'string',
+          format: 'date-time',
+          description: expect.stringContaining('users.timezone') as unknown,
+        },
+      },
+    });
   });
 
   it.each([
