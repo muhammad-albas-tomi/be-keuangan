@@ -20,7 +20,15 @@ export const SyncErrorCode = {
   TRANSFER_INVALID: 'transferInvalid',
   ADJUSTMENT_INVALID: 'adjustmentInvalid',
   OCCURRED_ON_IN_FUTURE: 'occurredOnInFuture',
+  SOURCE_NOT_ALLOWED: 'sourceNotAllowed',
+  SOURCE_IMMUTABLE: 'sourceImmutable',
 } as const;
+
+/**
+ * Asal tulisan. `sync` = operasi klien lewat `/sync/transactions`; `system` = kode server
+ * (worker transaksi berulang, kontrak S3 §3.1). Tidak pernah dibaca dari payload operasi.
+ */
+export type WriteOrigin = 'sync' | 'system';
 
 export const syncError = (code: string, detail: string, attr: string) =>
   new BaseExceptionResponse(code, detail, attr);
@@ -37,6 +45,20 @@ export function validateShape(
 ): BaseExceptionResponse[] {
   const { type, source, accountId, toAccountId, categoryId } = input;
   const errors: BaseExceptionResponse[] = [];
+
+  // Transaksi berulang hanya pemasukan/pengeluaran (K-S3-4a); selebihnya sama dengan manual.
+  if (
+    source === TransactionSource.RECURRING &&
+    type === TransactionType.TRANSFER
+  ) {
+    return [
+      syncError(
+        SyncErrorCode.TRANSFER_INVALID,
+        'Transaksi berulang harus berupa pemasukan atau pengeluaran',
+        'type',
+      ),
+    ];
+  }
 
   if (source === TransactionSource.ADJUSTMENT) {
     if (type === TransactionType.TRANSFER) {
@@ -127,6 +149,40 @@ export function validateShape(
     );
   }
   return errors;
+}
+
+/**
+ * Aturan `source` (kontrak S3 §4). Update (`current` = sumber baris server) wajib membawa sumber
+ * yang sama → selain itu `sourceImmutable`. Create `recurring` hanya dari kode server
+ * (`origin: 'system'`) → dari sinkron `sourceNotAllowed`. Hapus tidak memeriksa sumber.
+ */
+export function validateSource(
+  source: TransactionSource,
+  {
+    origin,
+    current,
+  }: { origin: WriteOrigin; current: TransactionSource | null },
+): BaseExceptionResponse[] {
+  if (current !== null) {
+    return source === current
+      ? []
+      : [
+          syncError(
+            SyncErrorCode.SOURCE_IMMUTABLE,
+            'Sumber transaksi tidak bisa diubah',
+            'source',
+          ),
+        ];
+  }
+  return source === TransactionSource.RECURRING && origin !== 'system'
+    ? [
+        syncError(
+          SyncErrorCode.SOURCE_NOT_ALLOWED,
+          'Transaksi berulang hanya dibuat oleh server',
+          'source',
+        ),
+      ]
+    : [];
 }
 
 /** `YYYY-MM-DD` + `days` hari (aritmetika kalender murni, tanpa zona waktu). */

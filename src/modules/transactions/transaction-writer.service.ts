@@ -11,13 +11,20 @@ import {
   Transaction,
   TRANSACTIONS_SYNC_SEQ,
 } from './entities/transaction.entity';
-import { TransactionWriteResult } from './interfaces/sync-operation.interface';
+import { TransactionSource } from './enums/transaction-source.enum';
+import {
+  SystemWriteResult,
+  TransactionWriteOptions,
+  TransactionWriteResult,
+} from './interfaces/sync-operation.interface';
 import {
   mapWriteFailure,
   SyncErrorCode,
   syncError,
   validateOccurredOn,
   validateShape,
+  validateSource,
+  WriteOrigin,
 } from './transaction-rules';
 import {
   ParsedOperation,
@@ -34,9 +41,9 @@ const rejected = (
 ): TransactionWriteResult => ({ status: 'rejected', transaction, errors });
 
 const applied = (
-  status: 'created' | 'updated' | 'deleted' | 'conflict',
+  status: 'created' | 'updated' | 'deleted' | 'conflict' | 'duplicate',
   transaction: Transaction,
-): TransactionWriteResult => ({ status, transaction, errors: null });
+): SystemWriteResult => ({ status, transaction, errors: null });
 
 /**
  * Penulis tunggal tabel `transactions` untuk satu operasi sinkron (kontrak §3.4, D-17, D-27).
@@ -44,19 +51,38 @@ const applied = (
  * **Pemanggil wajib** sudah berada di dalam transaksi DB dan memegang `lockUserWrites(manager, userId)`:
  * kunci itulah yang membuat urutan commit per pengguna sama dengan urutan `syncSeq` (K-2), dan
  * membuat pemeriksaan-lalu-tulis di sini bebas balapan untuk pengguna yang sama. Penulis tidak
- * mengurus receipt/idempotensi (`duplicate`, S2-BE-5).
+ * mengurus receipt sinkron (`duplicate` sinkron milik `SyncService`, S2-BE-5).
  *
  * Satu operasi yang salah tidak pernah melempar: hasilnya `rejected` + `errors` (bukan 400).
  * Tulis memakai query builder (`INSERT`/`UPDATE … version + 1, syncSeq = nextval`), karena
  * `repository.update()` tidak menaikkan versi dan default `syncSeq` tidak berlaku pada UPDATE.
+ *
+ * Dua jalur (kontrak S3 §3.1, §4), validasi selebihnya identik:
+ * - **sinkron** (`apply(manager, userId, operation)`): create `source: 'recurring'` →
+ *   `sourceNotAllowed`.
+ * - **internal** (`apply(…, { origin: 'system' })`, worker transaksi berulang): create `recurring`
+ *   diizinkan; create ulang dengan `id` + `clientId` yang sama → `duplicate` (idempoten).
+ * Keduanya: update yang mengganti `source` baris server → `sourceImmutable`.
  */
 @Injectable()
 export class TransactionWriter {
+  apply(
+    manager: EntityManager,
+    userId: string,
+    operation: unknown,
+  ): Promise<TransactionWriteResult>;
+  apply(
+    manager: EntityManager,
+    userId: string,
+    operation: unknown,
+    options: TransactionWriteOptions,
+  ): Promise<SystemWriteResult>;
   async apply(
     manager: EntityManager,
     userId: string,
     operation: unknown,
-  ): Promise<TransactionWriteResult> {
+    { origin = 'sync' }: TransactionWriteOptions = {},
+  ): Promise<SystemWriteResult> {
     const parsed = await parseSyncOperation(operation);
     if (Array.isArray(parsed)) return rejected(parsed);
 
@@ -65,9 +91,9 @@ export class TransactionWriter {
 
     switch (parsed.kind) {
       case 'create':
-        return this.create(manager, userId, parsed, existing);
+        return this.create(manager, userId, parsed, existing, origin);
       case 'update':
-        return this.update(manager, userId, parsed, own);
+        return this.update(manager, userId, parsed, own, origin);
       case 'delete':
         return this.remove(manager, userId, parsed, own);
     }
@@ -78,11 +104,12 @@ export class TransactionWriter {
     userId: string,
     operation: Extract<ParsedOperation, { kind: 'create' }>,
     existing: Transaction | null,
-  ): Promise<TransactionWriteResult> {
+    origin: WriteOrigin,
+  ): Promise<SystemWriteResult> {
     if (existing) {
       // Baris milik pengguna lain tidak boleh bocor: hanya `idConflict`, tanpa baris.
       return existing.userId === userId
-        ? applied('conflict', existing)
+        ? this.existingOwn(existing, operation.clientId, origin)
         : rejected([
             syncError(
               SyncErrorCode.ID_CONFLICT,
@@ -92,7 +119,10 @@ export class TransactionWriter {
           ]);
     }
 
-    const input = await this.validateInput(manager, userId, operation.data);
+    const input = await this.validateInput(manager, userId, operation.data, {
+      origin,
+      current: null,
+    });
     if (Array.isArray(input)) return rejected(input);
 
     try {
@@ -119,7 +149,7 @@ export class TransactionWriter {
         // Balapan `id` antarpengguna (kunci berbeda) atau `clientId` sudah dipakai transaksi lain.
         const winner = await this.findById(manager, operation.id);
         return winner?.userId === userId
-          ? applied('conflict', winner)
+          ? this.existingOwn(winner, operation.clientId, origin)
           : rejected([
               syncError(
                 SyncErrorCode.ID_CONFLICT,
@@ -141,14 +171,18 @@ export class TransactionWriter {
     userId: string,
     operation: Extract<ParsedOperation, { kind: 'update' }>,
     own: Transaction | null,
-  ): Promise<TransactionWriteResult> {
+    origin: WriteOrigin,
+  ): Promise<SystemWriteResult> {
     if (!own) return rejected([this.notFound()]);
     // Hapus menang, lalu server menang (K-1): keduanya `conflict` + baris server.
     if (own.deletedAt || own.version !== operation.baseVersion) {
       return applied('conflict', own);
     }
 
-    const input = await this.validateInput(manager, userId, operation.data);
+    const input = await this.validateInput(manager, userId, operation.data, {
+      origin,
+      current: own.source,
+    });
     if (Array.isArray(input)) return rejected(input, own);
 
     try {
@@ -181,7 +215,7 @@ export class TransactionWriter {
     userId: string,
     operation: Extract<ParsedOperation, { kind: 'delete' }>,
     own: Transaction | null,
-  ): Promise<TransactionWriteResult> {
+  ): Promise<SystemWriteResult> {
     if (!own) return rejected([this.notFound()]);
     // Idempoten: tombstone yang sudah ada tidak menaikkan `version`/`syncSeq` lagi.
     if (own.deletedAt) return applied('deleted', own);
@@ -204,19 +238,39 @@ export class TransactionWriter {
   }
 
   /**
-   * `data` → DTO valid, lalu aturan bisnis: kombinasi tipe, tanggal ≤ hari ini + 1 (zona waktu
-   * pengguna, D-06), dan kepemilikan akun/kategori lewat `id + userId` (anti-IDOR; akun/kategori
-   * yang diarsip diterima, A-16). Pemeriksaan DB terakhir, setelah semua pemeriksaan murni lolos.
+   * Baris milik pengguna ini sudah ada untuk `id` create. Jalur internal dengan `clientId` sama =
+   * kemunculan yang sama diproses ulang → `duplicate` (tanpa menulis; tombstone tidak dihidupkan).
+   * Selain itu `conflict` + baris server, tanpa menimpa.
+   */
+  private existingOwn(
+    row: Transaction,
+    clientId: string,
+    origin: WriteOrigin,
+  ): SystemWriteResult {
+    return origin === 'system' && row.clientId === clientId
+      ? applied('duplicate', row)
+      : applied('conflict', row);
+  }
+
+  /**
+   * `data` → DTO valid, lalu aturan bisnis: sumber (kontrak S3 §4), kombinasi tipe, tanggal ≤
+   * hari ini + 1 (zona waktu pengguna, D-06), dan kepemilikan akun/kategori lewat `id + userId`
+   * (anti-IDOR; akun/kategori yang diarsip diterima, A-16). Pemeriksaan DB terakhir, setelah
+   * semua pemeriksaan murni lolos. `current` = sumber baris server (update) atau `null` (create).
    */
   private async validateInput(
     manager: EntityManager,
     userId: string,
     data: Record<string, unknown>,
+    rules: { origin: WriteOrigin; current: TransactionSource | null },
   ): Promise<TransactionInputDto | BaseExceptionResponse[]> {
     const input = await parseTransactionInput(data);
     if (Array.isArray(input)) return input;
 
-    const errors = validateShape(input);
+    const errors = [
+      ...validateSource(input.source, rules),
+      ...validateShape(input),
+    ];
     const user = await manager.findOne(User, {
       select: { id: true, timezone: true },
       where: { id: userId },

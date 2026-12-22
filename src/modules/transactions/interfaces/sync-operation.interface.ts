@@ -2,6 +2,7 @@ import { BaseExceptionResponse } from 'src/common/bases/base.response';
 import { SyncStatus } from 'src/modules/sync/entities/sync-receipt.entity';
 import { Transaction } from '../entities/transaction.entity';
 import { TransactionInputDto } from '../dto/transaction-input.dto';
+import { WriteOrigin } from '../transaction-rules';
 
 /** Operasi sinkron kontrak §3.2: `baseVersion: null` = create; `deleted: true` = hapus (baseVersion diabaikan). */
 export type SyncOperation =
@@ -22,4 +23,24 @@ export interface TransactionWriteResult {
   transaction: Transaction | null;
   /** Hanya untuk `rejected`. */
   errors: BaseExceptionResponse[] | null;
+}
+
+/**
+ * Opsi `TransactionWriter.apply` khusus kode server; sinkron tidak pernah meneruskannya, sehingga
+ * klien tidak bisa mengaktifkannya lewat payload. Default `origin: 'sync'`.
+ */
+export interface TransactionWriteOptions {
+  origin?: WriteOrigin;
+}
+
+/**
+ * Hasil jalur internal: sama dengan `TransactionWriteResult`, ditambah `duplicate` untuk create
+ * `origin: 'system'` yang `id` + `clientId`-nya sudah ada milik pengguna ini (proses ulang
+ * kemunculan berulang yang sama, kontrak S3 §3.1), termasuk bila baris itu sudah dihapus.
+ */
+export interface SystemWriteResult extends Omit<
+  TransactionWriteResult,
+  'status'
+> {
+  status: SyncStatus;
 }

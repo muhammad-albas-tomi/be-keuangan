@@ -24,7 +24,11 @@ export class TransactionInputDto {
   @IsTransactionType()
   type: TransactionType;
 
-  @ApiProperty({ enum: TransactionSource })
+  @ApiProperty({
+    enum: TransactionSource,
+    description:
+      'Create dari sinkron hanya `manual`/`adjustment` (`recurring` → `sourceNotAllowed`). Update wajib sama dengan sumber baris di server (selain itu `sourceImmutable`).',
+  })
   @IsTransactionSource()
   source: TransactionSource;
 
@@ -47,7 +51,7 @@ export class TransactionInputDto {
     format: 'uuid',
     nullable: true,
     description:
-      'Wajib untuk pengeluaran manual; null untuk pemasukan, transfer, dan penyesuaian',
+      'Wajib untuk pengeluaran manual dan berulang; null untuk pemasukan, transfer, dan penyesuaian',
   })
   @IsNullableField()
   @IsEntityId()

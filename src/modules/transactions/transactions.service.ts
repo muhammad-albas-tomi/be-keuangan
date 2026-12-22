@@ -18,7 +18,8 @@ export class TransactionsService {
 
   /**
    * Pengeluaran fleksibel periode berjalan untuk engine batas harian (F06-2, BR-2, §3.5).
-   * Satu query agregat `SUM … FILTER`. Hanya `expense` bukan `adjustment`, tidak dihapus,
+   * Satu query agregat `SUM … FILTER`. Hanya `expense` bukan `adjustment` (jadi `manual` dan
+   * `recurring`, kontrak S3 §4), tidak dihapus,
    * dengan `kind` kategori yang **berlaku sekarang** (A-17); pemasukan dan transfer tidak masuk.
    * Transaksi bertanggal setelah `today` (toleransi hari ini + 1, A-22) belum dihitung.
    * `periodStart`/`today` adalah `LocalDate` (`YYYY-MM-DD`) pengguna.

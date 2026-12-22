@@ -18,6 +18,7 @@ import { createAccount, createCategory, createUser } from './utils/factories';
 interface TransactionBody {
   id: string;
   clientId: string;
+  source: string;
   accountId: string;
   amount: number;
   occurredAt: string;
@@ -936,6 +937,134 @@ describe('Sinkron transaksi F05-6 (e2e)', () => {
         .set('Authorization', auth)
         .send({ operations: [], userId: randomUUID() })
         .expect(400);
+    });
+  });
+
+  describe('sumber transaksi dan jalur internal worker (kontrak S3 §3.1, §4)', () => {
+    /** Tulis lewat jalur internal worker: transaksi DB + kunci pengguna, `origin: 'system'`. */
+    const applySystem = (userId: string, operation: Op) =>
+      ds.transaction(async (manager) => {
+        await lockUserWrites(manager, userId);
+        return writer.apply(manager, userId, operation, { origin: 'system' });
+      });
+
+    it('push create recurring → rejected sourceNotAllowed (juga saat dikirim ulang); payload tidak bisa mengaktifkan jalur internal', async () => {
+      const { user, auth, create } = await seed();
+      const plain = create({ source: 'recurring' });
+      const smuggledEnvelope = {
+        ...create({ source: 'recurring' }),
+        origin: 'system',
+      };
+      const smuggledData = create({ source: 'recurring', origin: 'system' });
+
+      const results = await pushOk(auth, [
+        plain,
+        smuggledEnvelope,
+        smuggledData,
+      ]);
+      const [replay] = await pushOk(auth, [plain]);
+
+      expect(results.map(({ status }) => status)).toEqual([
+        'rejected',
+        'rejected',
+        'rejected',
+      ]);
+      expect(results[0].errors).toEqual([
+        expect.objectContaining({ code: 'sourceNotAllowed', attr: 'source' }),
+      ]);
+      expect(results[1].errors).toEqual([
+        expect.objectContaining({ code: 'sourceNotAllowed', attr: 'source' }),
+      ]);
+      expect(results[2].errors).toEqual([
+        expect.objectContaining({
+          code: 'whitelistValidation',
+          attr: 'origin',
+        }),
+      ]);
+      expect(replay).toMatchObject({
+        status: 'rejected',
+        errors: results[0].errors,
+      });
+      expect(await countRows(user.id)).toBe(0);
+    });
+
+    it('jalur internal: created version 1, syncSeq naik, muncul di pull dengan source recurring; proses ulang → duplicate', async () => {
+      const { user, auth, create } = await seed();
+      const manual = create();
+      await pushOk(auth, [manual]);
+      const { nextCursor } = (await pullOk(auth)).meta;
+      const occurrence = create({ source: 'recurring', amount: 150_000 });
+
+      const result = await applySystem(user.id, occurrence);
+      const again = await applySystem(user.id, occurrence);
+
+      expect(result.status).toBe('created');
+      expect(result.transaction).toMatchObject({ version: 1 });
+      expect(result.transaction?.syncSeq).toBeGreaterThan(
+        (await rowOf(manual.id)).syncSeq,
+      );
+      expect(again.status).toBe('duplicate');
+      expect(await countRows(user.id)).toBe(2);
+
+      const page = await pullOk(auth, { cursor: nextCursor });
+      expect(page.data).toEqual([
+        expect.objectContaining({
+          id: occurrence.id,
+          clientId: occurrence.clientId,
+          source: 'recurring',
+          amount: 150_000,
+          version: 1,
+          deletedAt: null,
+        }),
+      ]);
+    });
+
+    it('baris recurring dari worker: push update dengan source sama → updated, ganti source → sourceImmutable, hapus → deleted', async () => {
+      const { user, auth, create, update, remove } = await seed();
+      const occurrence = create({ source: 'recurring' });
+      await applySystem(user.id, occurrence);
+
+      const [edited] = await pushOk(auth, [
+        update(occurrence.id, 1, { source: 'recurring', amount: 90_000 }),
+      ]);
+      const [switched] = await pushOk(auth, [
+        update(occurrence.id, 2, { source: 'manual' }),
+      ]);
+      const [deleted] = await pushOk(auth, [remove(occurrence.id)]);
+
+      expect(edited).toMatchObject({
+        status: 'updated',
+        transaction: { source: 'recurring', amount: 90_000, version: 2 },
+      });
+      expect(switched).toMatchObject({
+        status: 'rejected',
+        transaction: { source: 'recurring', version: 2 },
+        errors: [
+          expect.objectContaining({ code: 'sourceImmutable', attr: 'source' }),
+        ],
+      });
+      expect(deleted).toMatchObject({
+        status: 'deleted',
+        transaction: { source: 'recurring', version: 3 },
+      });
+    });
+
+    it('push update manual → recurring → rejected sourceImmutable, baris tetap', async () => {
+      const { auth, create, update } = await seed();
+      const manual = create();
+      await pushOk(auth, [manual]);
+
+      const [result] = await pushOk(auth, [
+        update(manual.id, 1, { source: 'recurring' }),
+      ]);
+
+      expect(result.errors).toEqual([
+        expect.objectContaining({ code: 'sourceImmutable', attr: 'source' }),
+      ]);
+      expect(await rowOf(manual.id)).toMatchObject({
+        source: 'manual',
+        version: 1,
+      });
     });
   });
 

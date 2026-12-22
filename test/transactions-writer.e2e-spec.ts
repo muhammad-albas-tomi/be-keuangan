@@ -44,6 +44,13 @@ describe('TransactionWriter dan flexibleSpent (e2e)', () => {
       return writer.apply(manager, userId, operation);
     });
 
+  /** Jalur internal (worker transaksi berulang, kontrak S3 §3.1): sama, plus `origin: 'system'`. */
+  const runSystem = (userId: string, operation: unknown) =>
+    ds.transaction(async (manager) => {
+      await lockUserWrites(manager, userId);
+      return writer.apply(manager, userId, operation, { origin: 'system' });
+    });
+
   const row = (id: string) =>
     ds.getRepository(Transaction).findOneOrFail({
       where: { id },
@@ -868,6 +875,289 @@ describe('TransactionWriter dan flexibleSpent (e2e)', () => {
     );
   });
 
+  describe('sumber transaksi dari sinkron (kontrak S3 §4)', () => {
+    it('create source recurring → rejected sourceNotAllowed (attr source), tanpa baris', async () => {
+      const { user, create } = await seed();
+      const operation = create({ source: 'recurring' });
+
+      const result = await run(user.id, operation);
+
+      expect(result).toMatchObject({ status: 'rejected', transaction: null });
+      expect(result.errors).toEqual([
+        expect.objectContaining({ code: 'sourceNotAllowed', attr: 'source' }),
+      ]);
+      expect(await countRows(operation.id)).toBe(0);
+    });
+
+    it.each([
+      ['manual → recurring', 'manual', 'recurring'],
+      ['recurring → manual', 'recurring', 'manual'],
+      ['adjustment → recurring', 'adjustment', 'recurring'],
+      ['manual → adjustment', 'manual', 'adjustment'],
+    ])(
+      'update %s → rejected sourceImmutable, baris dan version tetap',
+      async (_label, from, to) => {
+        const { user, create, data } = await seed();
+        // Penyesuaian tanpa kategori; recurring/manual expense berkategori (bentuk sah).
+        const shape = (source: string) =>
+          source === 'adjustment' ? { source, categoryId: null } : { source };
+        const operation = create(shape(from));
+        expect((await runSystem(user.id, operation)).status).toBe('created');
+        const before = await row(operation.id);
+
+        const result = await run(user.id, {
+          clientId: randomUUID(),
+          id: operation.id,
+          baseVersion: 1,
+          data: data(shape(to)),
+        });
+
+        expect(result.status).toBe('rejected');
+        expect(result.errors).toEqual([
+          expect.objectContaining({ code: 'sourceImmutable', attr: 'source' }),
+        ]);
+        expect(result.transaction).toMatchObject({
+          id: operation.id,
+          version: 1,
+        });
+        expect(await row(operation.id)).toMatchObject({
+          source: from,
+          version: 1,
+          syncSeq: before.syncSeq,
+        });
+      },
+    );
+
+    it('baris recurring: update dengan source sama → updated; hapus → deleted', async () => {
+      const { user, create, data } = await seed();
+      const operation = create({ source: 'recurring', amount: 100_000 });
+      await runSystem(user.id, operation);
+
+      const updated = await run(user.id, {
+        clientId: randomUUID(),
+        id: operation.id,
+        baseVersion: 1,
+        data: data({ source: 'recurring', amount: 90_000, note: 'listrik' }),
+      });
+      expect(updated.status).toBe('updated');
+      expect(updated.transaction).toMatchObject({
+        source: TransactionSource.RECURRING,
+        amount: 90_000,
+        note: 'listrik',
+        version: 2,
+      });
+
+      const deleted = await run(user.id, {
+        clientId: randomUUID(),
+        id: operation.id,
+        baseVersion: 2,
+        deleted: true,
+      });
+      expect(deleted.status).toBe('deleted');
+      expect(deleted.transaction).toMatchObject({
+        source: TransactionSource.RECURRING,
+        version: 3,
+      });
+      expect(deleted.transaction?.deletedAt).toBeInstanceOf(Date);
+    });
+  });
+
+  describe('jalur internal origin system (worker transaksi berulang, S3 §3.1)', () => {
+    it('create recurring → created, version 1, syncSeq setelah tulis sebelumnya', async () => {
+      const { user, account, category, create } = await seed();
+      const earlier = await run(user.id, create());
+      const operation = create({ source: 'recurring', note: 'Sewa' });
+
+      const result = await runSystem(user.id, operation);
+
+      expect(result.status).toBe('created');
+      expect(result.errors).toBeNull();
+      expect(result.transaction).toMatchObject({
+        id: operation.id,
+        clientId: operation.clientId,
+        userId: user.id,
+        source: TransactionSource.RECURRING,
+        type: TransactionType.EXPENSE,
+        accountId: account.id,
+        categoryId: category.id,
+        note: 'Sewa',
+        version: 1,
+      });
+      expect(result.transaction?.syncSeq).toBeGreaterThan(
+        earlier.transaction?.syncSeq as number,
+      );
+    });
+
+    it('income recurring tanpa kategori → created', async () => {
+      const { user, create } = await seed();
+      const result = await runSystem(
+        user.id,
+        create({ source: 'recurring', type: 'income', categoryId: null }),
+      );
+      expect(result.status).toBe('created');
+    });
+
+    it('idempoten: operasi sama diproses ulang → duplicate tanpa tulis, termasuk setelah pengguna menghapusnya', async () => {
+      const { user, create } = await seed();
+      const operation = create({ source: 'recurring' });
+      await runSystem(user.id, operation);
+      const first = await row(operation.id);
+
+      const again = await runSystem(user.id, operation);
+      expect(again.status).toBe('duplicate');
+      expect(again.errors).toBeNull();
+      expect(again.transaction).toMatchObject({
+        id: operation.id,
+        version: 1,
+        syncSeq: first.syncSeq,
+      });
+
+      await run(user.id, {
+        clientId: randomUUID(),
+        id: operation.id,
+        baseVersion: 1,
+        deleted: true,
+      });
+      const tombstone = await row(operation.id);
+      const afterDelete = await runSystem(user.id, operation);
+      expect(afterDelete.status).toBe('duplicate');
+      expect(afterDelete.transaction?.deletedAt).toBeInstanceOf(Date);
+      expect(await row(operation.id)).toMatchObject({
+        version: tombstone.version,
+        syncSeq: tombstone.syncSeq,
+      });
+      expect(await countRows(operation.id)).toBe(1);
+    });
+
+    it('id sama dengan clientId berbeda → conflict (bukan duplicate), tidak menimpa', async () => {
+      const { user, create } = await seed();
+      const operation = create({ source: 'recurring', amount: 1_000 });
+      await runSystem(user.id, operation);
+
+      const result = await runSystem(user.id, {
+        ...create({ source: 'recurring', amount: 2_000 }, operation.id),
+      });
+
+      expect(result.status).toBe('conflict');
+      expect((await row(operation.id)).amount).toBe(1_000);
+    });
+
+    it('jalur sinkron tidak memberi duplicate untuk id + clientId yang sama (tetap conflict)', async () => {
+      const { user, create } = await seed();
+      const operation = create();
+      await run(user.id, operation);
+
+      expect((await run(user.id, operation)).status).toBe('conflict');
+    });
+
+    it.each([
+      [
+        'expense tanpa kategori',
+        { categoryId: null },
+        'categoryRequired',
+        'categoryId',
+      ],
+      [
+        'income dengan kategori',
+        { type: 'income' },
+        'categoryNotAllowed',
+        'categoryId',
+      ],
+      [
+        'transfer',
+        { type: 'transfer', categoryId: null, toAccountId: 'ACCOUNT' },
+        'transferInvalid',
+        'type',
+      ],
+    ])('recurring %s → rejected %s', async (_label, overrides, code, attr) => {
+      const { user, create } = await seed();
+      const other = await createAccount(ds, user.id);
+      const resolved = Object.fromEntries(
+        Object.entries(overrides).map(([key, value]) => [
+          key,
+          value === 'ACCOUNT' ? other.id : value,
+        ]),
+      );
+      const operation = create({ source: 'recurring', ...resolved });
+
+      const result = await runSystem(user.id, operation);
+
+      expect(result.status).toBe('rejected');
+      expect(result.errors).toEqual([expect.objectContaining({ code, attr })]);
+      expect(await countRows(operation.id)).toBe(0);
+    });
+
+    it('tanggal > hari ini + 1 tetap ditolak occurredOnInFuture', async () => {
+      const { user, create, today } = await seed();
+      const operation = create({
+        source: 'recurring',
+        occurredOn: addDays(today, 2),
+      });
+
+      const result = await runSystem(user.id, operation);
+
+      expect(result.errors).toEqual([
+        expect.objectContaining({
+          code: 'occurredOnInFuture',
+          attr: 'occurredOn',
+        }),
+      ]);
+    });
+
+    it('IDOR: akun/kategori milik pengguna lain → rejected, tanpa baris', async () => {
+      const mine = await seed();
+      const theirs = await seed();
+
+      for (const [overrides, code, attr] of [
+        [{ accountId: theirs.account.id }, 'accountNotFound', 'accountId'],
+        [{ categoryId: theirs.category.id }, 'categoryNotFound', 'categoryId'],
+      ] as const) {
+        const operation = mine.create({ source: 'recurring', ...overrides });
+        const result = await runSystem(mine.user.id, operation);
+
+        expect(result).toMatchObject({ status: 'rejected', transaction: null });
+        expect(result.errors).toEqual([
+          expect.objectContaining({ code, attr }),
+        ]);
+        expect(await countRows(operation.id)).toBe(0);
+      }
+    });
+
+    it('id milik pengguna lain → rejected idConflict, bukan duplicate', async () => {
+      const mine = await seed();
+      const theirs = await seed();
+      const victim = theirs.create({ source: 'recurring' });
+      await runSystem(theirs.user.id, victim);
+
+      const result = await runSystem(mine.user.id, {
+        ...mine.create({ source: 'recurring' }, victim.id),
+        clientId: victim.clientId,
+      });
+
+      expect(result).toMatchObject({ status: 'rejected', transaction: null });
+      expect(result.errors).toEqual([
+        expect.objectContaining({ code: 'idConflict', attr: 'id' }),
+      ]);
+    });
+
+    it('update lewat jalur internal juga tidak bisa mengganti sumber', async () => {
+      const { user, create, data } = await seed();
+      const operation = create();
+      await run(user.id, operation);
+
+      const result = await runSystem(user.id, {
+        clientId: randomUUID(),
+        id: operation.id,
+        baseVersion: 1,
+        data: data({ source: 'recurring' }),
+      });
+
+      expect(result.errors).toEqual([
+        expect.objectContaining({ code: 'sourceImmutable', attr: 'source' }),
+      ]);
+    });
+  });
+
   describe('flexibleSpent (F06-2, BR-2)', () => {
     const PERIOD_START = '2026-12-01';
     const TODAY = '2026-12-21';
@@ -987,6 +1277,61 @@ describe('TransactionWriter dan flexibleSpent (e2e)', () => {
         spentBeforeToday: big + 20_000 + 5_000,
         spentToday: 10_000,
       });
+    });
+
+    it('recurring expense kategori fleksibel dihitung; recurring kategori tetap dan recurring income tidak (BR-2)', async () => {
+      const user = await createUser(ds);
+      const account = await createAccount(ds, user.id);
+      const flexible = await createCategory(ds, user.id, {
+        kind: CategoryKind.FLEXIBLE,
+      });
+      const fixed = await createCategory(ds, user.id, {
+        kind: CategoryKind.FIXED,
+      });
+      const recurring = {
+        accountId: account.id,
+        source: TransactionSource.RECURRING,
+      };
+
+      await createTransaction(ds, user.id, {
+        ...recurring,
+        categoryId: flexible.id,
+        amount: 40_000,
+        occurredOn: '2026-12-10',
+      });
+      await createTransaction(ds, user.id, {
+        ...recurring,
+        categoryId: flexible.id,
+        amount: 6_000,
+        occurredOn: TODAY,
+      });
+      await createTransaction(ds, user.id, {
+        accountId: account.id,
+        categoryId: flexible.id,
+        amount: 1_000,
+        occurredOn: TODAY,
+      });
+      // tidak dihitung: tagihan tetap dan pemasukan berulang
+      await createTransaction(ds, user.id, {
+        ...recurring,
+        categoryId: fixed.id,
+        amount: 1_500_000,
+        occurredOn: '2026-12-10',
+      });
+      await createTransaction(ds, user.id, {
+        ...recurring,
+        type: TransactionType.INCOME,
+        categoryId: null,
+        amount: 5_000_000,
+        occurredOn: TODAY,
+      });
+
+      await expect(
+        service.flexibleSpent(user.id, {
+          periodStart: PERIOD_START,
+          today: TODAY,
+        }),
+      ).resolves.toEqual({ spentBeforeToday: 40_000, spentToday: 7_000 });
     });
 
     it('kind kategori yang berlaku sekarang dipakai untuk seluruh periode (A-17)', async () => {
