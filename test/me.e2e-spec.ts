@@ -78,6 +78,7 @@ describe('Profil GET/PATCH /me (e2e)', () => {
           name: 'Budi Santoso',
           timezone: 'Asia/Jakarta',
           periodStartDay: 1,
+          pendingTimezone: null,
           createdAt: user.createdAt.toISOString(),
         },
       });
@@ -86,7 +87,8 @@ describe('Profil GET/PATCH /me (e2e)', () => {
   });
 
   describe('PATCH /me', () => {
-    it('mengubah name, timezone, periodStartDay, username dan menyimpannya', async () => {
+    // Rincian zona tertunda (D-06) ada di `pending-timezone.e2e-spec.ts`.
+    it('mengubah name, periodStartDay, username dan menyimpannya; timezone menjadi pending', async () => {
       const user = await createUser(dataSource);
 
       const res = await patchMe(user, {
@@ -103,8 +105,14 @@ describe('Profil GET/PATCH /me (e2e)', () => {
           email: user.email,
           username: 'budi.baru',
           name: 'Budi Baru',
-          timezone: 'Asia/Makassar',
+          timezone: 'Asia/Jakarta',
           periodStartDay: 25,
+          pendingTimezone: {
+            timezone: 'Asia/Makassar',
+            effectiveOn: expect.stringMatching(
+              /^\d{4}-\d{2}-\d{2}$/,
+            ) as unknown,
+          },
           createdAt: user.createdAt.toISOString(),
         },
       });
@@ -114,7 +122,8 @@ describe('Profil GET/PATCH /me (e2e)', () => {
       expect(stored).toMatchObject({
         username: 'budi.baru',
         name: 'Budi Baru',
-        timezone: 'Asia/Makassar',
+        timezone: 'Asia/Jakarta',
+        pendingTimezone: 'Asia/Makassar',
         periodStartDay: 25,
         updatedBy: user.id,
       });

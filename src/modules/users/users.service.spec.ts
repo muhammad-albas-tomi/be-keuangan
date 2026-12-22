@@ -20,6 +20,8 @@ function makeUser(overrides: Partial<User> = {}): User {
     name: 'Budi',
     timezone: 'Asia/Jakarta',
     periodStartDay: 1,
+    pendingTimezone: null,
+    pendingTimezoneEffectiveOn: null,
     createdAt: new Date('2026-12-01T00:00:00.000Z'),
     ...overrides,
   });
@@ -189,6 +191,104 @@ describe('UsersService', () => {
       await expect(
         service.updateProfile(USER_ID, { username: 'siti' }),
       ).rejects.toBe(failure);
+    });
+
+    describe('timezone tertunda (D-06)', () => {
+      it.each([
+        // Jakarta sudah 2027-01-01 01:00 sementara New York masih 2026-12-31: zona efektif yang dipakai.
+        [
+          'Asia/Jakarta',
+          'America/New_York',
+          '2026-12-31T18:00:00Z',
+          '2027-01-02',
+        ],
+        // Arah sebaliknya, sekaligus pergantian tahun.
+        [
+          'America/New_York',
+          'Asia/Jakarta',
+          '2026-12-31T18:00:00Z',
+          '2027-01-01',
+        ],
+        ['Asia/Jakarta', 'Asia/Tokyo', '2028-02-28T10:00:00Z', '2028-02-29'],
+        ['Asia/Jakarta', 'Asia/Tokyo', '2027-02-28T10:00:00Z', '2027-03-01'],
+      ])(
+        '%s → %s pada %s: pending effectiveOn %s, timezone tidak ditulis',
+        async (current, requested, now, effectiveOn) => {
+          repository.findOneBy.mockResolvedValue(
+            makeUser({ timezone: current }),
+          );
+          await service.updateProfile(
+            USER_ID,
+            { timezone: requested },
+            new Date(now),
+          );
+          expect(repository.update).toHaveBeenCalledWith(
+            { id: USER_ID },
+            {
+              pendingTimezone: requested,
+              pendingTimezoneEffectiveOn: effectiveOn,
+              updatedBy: USER_ID,
+            },
+          );
+        },
+      );
+
+      it('pending lain ditimpa (effectiveOn dihitung ulang); field lain tetap langsung ditulis', async () => {
+        repository.findOneBy.mockResolvedValue(
+          makeUser({
+            pendingTimezone: 'Europe/London',
+            pendingTimezoneEffectiveOn: '2026-01-01',
+          }),
+        );
+        await service.updateProfile(
+          USER_ID,
+          { timezone: 'Asia/Tokyo', periodStartDay: 25 },
+          new Date('2026-12-22T03:00:00Z'),
+        );
+        expect(repository.update).toHaveBeenCalledWith(
+          { id: USER_ID },
+          {
+            periodStartDay: 25,
+            pendingTimezone: 'Asia/Tokyo',
+            pendingTimezoneEffectiveOn: '2026-12-23',
+            updatedBy: USER_ID,
+          },
+        );
+      });
+
+      it('zona efektif saat ada pending → pending dihapus', async () => {
+        repository.findOneBy.mockResolvedValue(
+          makeUser({
+            pendingTimezone: 'Asia/Tokyo',
+            pendingTimezoneEffectiveOn: '2026-12-23',
+          }),
+        );
+        await service.updateProfile(USER_ID, { timezone: 'Asia/Jakarta' });
+        expect(repository.update).toHaveBeenCalledWith(
+          { id: USER_ID },
+          {
+            pendingTimezone: null,
+            pendingTimezoneEffectiveOn: null,
+            updatedBy: USER_ID,
+          },
+        );
+      });
+
+      it('zona yang sudah tertunda dikirim ulang → tanpa UPDATE (effectiveOn awal tetap)', async () => {
+        const user = makeUser({
+          pendingTimezone: 'Asia/Tokyo',
+          pendingTimezoneEffectiveOn: '2026-12-23',
+        });
+        repository.findOneBy.mockResolvedValue(user);
+        await expect(
+          service.updateProfile(
+            USER_ID,
+            { timezone: 'Asia/Tokyo' },
+            new Date('2027-05-01T00:00:00Z'),
+          ),
+        ).resolves.toBe(user);
+        expect(repository.update).not.toHaveBeenCalled();
+      });
     });
 
     it('user terhapus sebelum UPDATE → 401 tokenInvalid', async () => {

@@ -30,12 +30,12 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { AuthThrottle } from '../auth/security/auth-throttle';
 import { SessionService } from '../auth/session/session.service';
 import { DeleteAccountDto } from './dto/delete-account.dto';
-import { ResponseUserDto } from './dto/response-user.dto';
+import { ResponseMeDto } from './dto/response-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
 import { UsersService } from './users.service';
 
-const USER_SCHEMA = {
-  properties: { data: { $ref: getSchemaPath(ResponseUserDto) } },
+const ME_SCHEMA = {
+  properties: { data: { $ref: getSchemaPath(ResponseMeDto) } },
 };
 
 const NOT_AUTHENTICATED =
@@ -45,7 +45,7 @@ const NOT_AUTHENTICATED =
 @Controller('me')
 @ApiTags('Me')
 @ApiBearerAuth()
-@ApiExtraModels(ResponseUserDto)
+@ApiExtraModels(ResponseMeDto)
 @UseGuards(JwtAuthGuard)
 export class MeController {
   constructor(
@@ -55,22 +55,28 @@ export class MeController {
 
   @Get()
   @ApiOperation({ summary: 'Mengambil profil pengguna' })
-  @ApiOkResponse({ schema: USER_SCHEMA })
+  @ApiOkResponse({ schema: ME_SCHEMA })
   @ApiUnauthorizedResponse({ description: NOT_AUTHENTICATED })
   async findMe(
     @CurrentUser('id') userId: string,
-  ): Promise<BaseSuccessResponse<ResponseUserDto>> {
+  ): Promise<BaseSuccessResponse<ResponseMeDto>> {
     const user = await this.usersService.findProfileOrFail(userId);
     return {
-      data: plainToInstance(ResponseUserDto, user, {
+      data: plainToInstance(ResponseMeDto, user, {
         excludeExtraneousValues: true,
       }),
     };
   }
 
   @Patch()
-  @ApiOperation({ summary: 'Mengubah profil pengguna' })
-  @ApiOkResponse({ schema: USER_SCHEMA })
+  @ApiOperation({
+    summary: 'Mengubah profil pengguna',
+    description:
+      '`timezone` berlaku mulai besok (D-06): zona berbeda dari zona efektif disimpan sebagai `pendingTimezone` ' +
+      '(`effectiveOn` = besok menurut zona efektif; pending lama ditimpa) dan `timezone` di respons tidak berubah; ' +
+      'zona yang sama dengan zona efektif menghapus pending. Field lain langsung berlaku.',
+  })
+  @ApiOkResponse({ schema: ME_SCHEMA })
   @ApiBadRequestResponse({
     description:
       '`validationError`: `isTimeZone`, `min`/`max`, `matches`, `whitelistValidation`, dst.',
@@ -80,10 +86,10 @@ export class MeController {
   async updateMe(
     @CurrentUser('id') userId: string,
     @Body() dto: UpdateUserDto,
-  ): Promise<BaseSuccessResponse<ResponseUserDto>> {
+  ): Promise<BaseSuccessResponse<ResponseMeDto>> {
     const user = await this.usersService.updateProfile(userId, dto);
     return {
-      data: plainToInstance(ResponseUserDto, user, {
+      data: plainToInstance(ResponseMeDto, user, {
         excludeExtraneousValues: true,
       }),
     };

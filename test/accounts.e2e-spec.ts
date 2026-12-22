@@ -8,6 +8,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { TransactionSource } from 'src/modules/transactions/enums/transaction-source.enum';
 import { TransactionType } from 'src/modules/transactions/enums/transaction-type.enum';
 import { Transaction } from 'src/modules/transactions/entities/transaction.entity';
+import { RecurringRule } from 'src/modules/recurring/entities/recurring-rule.entity';
+import { RecurringFrequency } from 'src/modules/recurring/enums/recurring-frequency.enum';
+import { RecurringRuleType } from 'src/modules/recurring/enums/recurring-rule-type.enum';
 import { DataSource, DeepPartial } from 'typeorm';
 import { createTestApp } from './utils/app';
 import { signAccessToken } from './utils/auth';
@@ -17,6 +20,7 @@ import {
   createTransaction,
   createUser,
 } from './utils/factories';
+import { createRecurringRule } from './utils/sprint3-factories';
 
 interface AccountBody {
   id: string;
@@ -723,6 +727,117 @@ describe('Akun / dompet F04 (e2e)', () => {
         await runner.release();
       }
       expect((await get(account.id)).status).toBe(200);
+    });
+
+    describe('aturan berulang (kontrak S3 §3)', () => {
+      it.each<[string, DeepPartial<RecurringRule>]>([
+        ['aktif', {}],
+        ['dijeda', { pausedAt: new Date(), nextRunOn: null }],
+        ['pemasukan', { type: RecurringRuleType.INCOME }],
+      ])(
+        'akun dirujuk aturan %s → 409 accountHasRecurringRules dan akun tetap ada',
+        async (_label, overrides) => {
+          const account = await createAccountRow(ds, user.id);
+          await createRecurringRule(ds, {
+            userId: user.id,
+            accountId: account.id,
+            ...overrides,
+          });
+
+          const res = await del(account.id);
+          expectError(res, 409, 'accountHasRecurringRules', 'id');
+          expect((res.body as ErrorBody).type).toBe('conflictError');
+          expect((await get(account.id)).status).toBe(200);
+        },
+      );
+
+      it('akun tanpa aturan → 204 walau akun lain dirujuk aturan', async () => {
+        const used = await createAccountRow(ds, user.id);
+        await createRecurringRule(ds, { userId: user.id, accountId: used.id });
+        const free = await createAccountRow(ds, user.id);
+
+        expect((await del(free.id)).status).toBe(204);
+        expect((await get(used.id)).status).toBe(200);
+      });
+
+      it('setelah aturan dihapus → 204', async () => {
+        const account = await createAccountRow(ds, user.id);
+        const rule = await createRecurringRule(ds, {
+          userId: user.id,
+          accountId: account.id,
+        });
+        expectError(
+          await del(account.id),
+          409,
+          'accountHasRecurringRules',
+          'id',
+        );
+
+        await ds.getRepository(RecurringRule).delete({ id: rule.id });
+
+        expect((await del(account.id)).status).toBe(204);
+        expectError(await get(account.id), 404, 'notFound', 'id');
+      });
+
+      it('transaksi dan aturan sekaligus → accountHasTransactions dicek lebih dulu', async () => {
+        const account = await createAccountRow(ds, user.id);
+        await createTransaction(ds, user.id, { accountId: account.id });
+        await createRecurringRule(ds, {
+          userId: user.id,
+          accountId: account.id,
+        });
+
+        expectError(await del(account.id), 409, 'accountHasTransactions', 'id');
+      });
+
+      it('IDOR: akun pengguna lain yang dirujuk aturan → 404, bukan 409', async () => {
+        const foreign = await createAccountRow(ds, userB.id);
+        await createRecurringRule(ds, {
+          userId: userB.id,
+          accountId: foreign.id,
+        });
+
+        expectError(await del(foreign.id), 404, 'notFound', 'id');
+        const rows = await ds.query<unknown[]>(
+          `SELECT 1 FROM accounts WHERE id = $1`,
+          [foreign.id],
+        );
+        expect(rows).toHaveLength(1);
+      });
+
+      it('balapan: insert aturan yang belum commit menahan DELETE, lalu 23503 → 409 (bukan 500)', async () => {
+        const account = await createAccountRow(ds, user.id);
+        const runner = ds.createQueryRunner();
+        await runner.connect();
+        await runner.startTransaction();
+        try {
+          // Penulis tanpa `lockUserWrites`: FK memegang kunci pada baris akun hingga commit.
+          await runner.manager.insert(RecurringRule, {
+            userId: user.id,
+            name: 'Gaji',
+            type: RecurringRuleType.INCOME,
+            accountId: account.id,
+            categoryId: null,
+            amount: 1_000,
+            frequency: RecurringFrequency.DAILY,
+            dayOfWeek: null,
+            dayOfMonth: null,
+            startOn: '2027-01-01',
+            nextRunOn: '2027-01-01',
+          });
+
+          const pending = del(account.id).then((res) => res);
+          // DELETE sudah lolos cek EXISTS (baris belum terlihat) dan menunggu kunci baris akun.
+          await sleep(500);
+          await runner.commitTransaction();
+
+          expectError(await pending, 409, 'accountHasRecurringRules', 'id');
+        } finally {
+          if (runner.isTransactionActive) await runner.rollbackTransaction();
+          await runner.release();
+        }
+        expect((await get(account.id)).status).toBe(200);
+      });
     });
   });
 

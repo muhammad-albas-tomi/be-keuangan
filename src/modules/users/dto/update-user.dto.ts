@@ -49,7 +49,11 @@ export class UpdateUserDto {
   @IsUsername()
   username?: string;
 
-  @ApiPropertyOptional({ example: 'Asia/Jakarta', description: 'Zona IANA' })
+  @ApiPropertyOptional({
+    example: 'Asia/Jakarta',
+    description:
+      'Zona IANA. Berlaku mulai besok (D-06): disimpan sebagai `pendingTimezone`; zona efektif menghapus pending.',
+  })
   @ValidateIf(isProvided)
   @IsTimeZone()
   timezone?: string;

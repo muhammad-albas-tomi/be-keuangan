@@ -118,7 +118,8 @@ export class AccountsController {
   @Delete(':id')
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({
-    summary: 'Hapus akun permanen; ditolak bila pernah dipakai transaksi',
+    summary:
+      'Hapus akun permanen; ditolak bila pernah dipakai transaksi atau dirujuk aturan berulang',
   })
   @ApiNoContentResponse({ description: 'Akun terhapus.' })
   @UnauthorizedSwaggerExample()
@@ -127,7 +128,8 @@ export class AccountsController {
   })
   @ApiConflictResponse({
     description:
-      '`accountHasTransactions`: ada transaksi (termasuk yang sudah dihapus) yang merujuk akun',
+      '`accountHasTransactions`: ada transaksi (termasuk yang sudah dihapus) yang merujuk akun (dicek lebih dulu). ' +
+      '`accountHasRecurringRules`: ada aturan transaksi berulang (aktif maupun dijeda) yang merujuk akun',
   })
   async remove(
     @CurrentUser('id') userId: string,

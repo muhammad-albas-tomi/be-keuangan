@@ -4,6 +4,10 @@ import { NotFoundException } from 'src/common/bases/exceptions/templates/not-fou
 import { UserScopedService } from 'src/common/bases/user-scoped.service';
 import { lockUserWrites } from 'src/common/database/user-lock';
 import {
+  RECURRING_RULES_ACCOUNT_FK,
+  RecurringRule,
+} from '../recurring/entities/recurring-rule.entity';
+import {
   Transaction,
   TRANSACTIONS_ACCOUNT_FK,
   TRANSACTIONS_TO_ACCOUNT_FK,
@@ -32,6 +36,21 @@ const accountHasTransactions = () =>
     'id',
     'accountHasTransactions',
   );
+
+/** Pesan 409 `accountHasRecurringRules` (kontrak S3 §3): aturan berulang, aktif maupun dijeda, merujuk akun. */
+const accountHasRecurringRules = () =>
+  new ConflictException(
+    'Akun masih dipakai transaksi berulang sehingga tidak bisa dihapus. Hapus aturan berulangnya, atau arsipkan akun ini.',
+    'id',
+    'accountHasRecurringRules',
+  );
+
+/** 409 per FK yang menahan `DELETE accounts` (balapan dengan penulis tanpa `lockUserWrites`, B4). */
+const CONFLICT_BY_FOREIGN_KEY: Record<string, () => ConflictException> = {
+  [TRANSACTIONS_ACCOUNT_FK]: accountHasTransactions,
+  [TRANSACTIONS_TO_ACCOUNT_FK]: accountHasTransactions,
+  [RECURRING_RULES_ACCOUNT_FK]: accountHasRecurringRules,
+};
 
 const STATUS_WHERE: Record<AccountStatus, FindOptionsWhere<Account>> = {
   [AccountStatus.ACTIVE]: { archivedAt: IsNull() },
@@ -91,8 +110,11 @@ export class AccountsService extends UserScopedService<Account> {
    * Hapus permanen (F04-5). Dalam satu transaksi di bawah `lockUserWrites` supaya tidak
    * menyalip penulisan transaksi (sinkron) milik pengguna yang sama. Akun yang masih dirujuk
    * baris `transactions` mana pun (`accountId`/`toAccountId`, termasuk tombstone, D-30) → 409
-   * `accountHasTransactions`. Penulis yang tidak memakai kunci tetap tertahan FK `NO ACTION`:
-   * 23503 pada FK akun dipetakan ke 409 yang sama (B4).
+   * `accountHasTransactions`. Akun yang dirujuk aturan berulang (aktif maupun dijeda) → 409
+   * `accountHasRecurringRules`. Urutan cek: transaksi dulu, karena akun bertransaksi tidak bisa
+   * dihapus sama sekali (jalan keluarnya arsip), sedangkan aturan masih bisa dihapus pengguna.
+   * Penulis yang tidak memakai kunci tetap tertahan FK `NO ACTION`: 23503 pada FK akun
+   * (`transactions` maupun `recurring_rules`) dipetakan ke 409 dengan kode yang sesuai (B4).
    */
   async remove(userId: string, id: string): Promise<void> {
     try {
@@ -118,10 +140,18 @@ export class AccountsService extends UserScopedService<Account> {
         });
         if (referenced) throw accountHasTransactions();
 
+        // `withDeleted`: FK berlaku untuk baris apa pun, termasuk yang soft-deleted.
+        const usedByRule = await manager.exists(RecurringRule, {
+          withDeleted: true,
+          where: { userId, accountId: id },
+        });
+        if (usedByRule) throw accountHasRecurringRules();
+
         await manager.delete(Account, { id, userId });
       });
     } catch (error) {
-      if (isAccountForeignKeyViolation(error)) throw accountHasTransactions();
+      const conflict = accountForeignKeyConflict(error);
+      if (conflict) throw conflict;
       throw error;
     }
   }
@@ -155,16 +185,21 @@ export class AccountsService extends UserScopedService<Account> {
   }
 }
 
-/** 23503 pada FK `transactions.accountId`/`toAccountId` (dikenali dari nama constraint). */
-function isAccountForeignKeyViolation(error: unknown): boolean {
-  return (
+/** 409 untuk 23503 pada FK yang merujuk akun (dikenali dari nama constraint); selain itu `undefined`. */
+function accountForeignKeyConflict(
+  error: unknown,
+): ConflictException | undefined {
+  if (
     error instanceof QueryFailedError &&
     'code' in error &&
     error.code === '23503' &&
     'constraint' in error &&
-    (error.constraint === TRANSACTIONS_ACCOUNT_FK ||
-      error.constraint === TRANSACTIONS_TO_ACCOUNT_FK)
-  );
+    typeof error.constraint === 'string' &&
+    Object.hasOwn(CONFLICT_BY_FOREIGN_KEY, error.constraint)
+  ) {
+    return CONFLICT_BY_FOREIGN_KEY[error.constraint]();
+  }
+  return undefined;
 }
 
 /** 23505 pada indeks nama → 409 `accountNameTaken`; error lain diteruskan apa adanya. */

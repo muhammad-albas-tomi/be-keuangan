@@ -1,5 +1,6 @@
 import { ApiProperty } from '@nestjs/swagger';
-import { Expose } from 'class-transformer';
+import { Expose, Transform } from 'class-transformer';
+import type { User } from '../entities/user.entity';
 
 /**
  * `UserDto` kontrak §2.2. Pakai dengan
@@ -34,4 +35,41 @@ export class ResponseUserDto {
   @ApiProperty({ type: String, format: 'date-time' })
   @Expose()
   createdAt: Date;
+}
+
+/** Zona waktu yang menunggu diterapkan worker (kontrak S3 §5, D-06). */
+export class PendingTimezoneDto {
+  @ApiProperty({ example: 'America/New_York', description: 'Zona IANA baru' })
+  timezone: string;
+
+  @ApiProperty({
+    format: 'date',
+    example: '2026-12-23',
+    description:
+      'Tanggal lokal mulai berlaku: besok menurut zona efektif saat diminta',
+  })
+  effectiveOn: string;
+}
+
+/**
+ * `MeDto` (kontrak S3 §5) untuk `GET /me` dan `PATCH /me`: `UserDto` ditambah `pendingTimezone`.
+ * Sesi auth (`AuthSessionDto.user`) tetap `ResponseUserDto`.
+ */
+export class ResponseMeDto extends ResponseUserDto {
+  @ApiProperty({
+    type: PendingTimezoneDto,
+    nullable: true,
+    description:
+      'Ganti zona waktu yang belum berlaku; `timezone` tetap zona efektif sampai worker menerapkannya',
+  })
+  @Expose()
+  @Transform(({ obj }: { obj: User }) =>
+    obj.pendingTimezone
+      ? {
+          timezone: obj.pendingTimezone,
+          effectiveOn: obj.pendingTimezoneEffectiveOn,
+        }
+      : null,
+  )
+  pendingTimezone: PendingTimezoneDto | null;
 }

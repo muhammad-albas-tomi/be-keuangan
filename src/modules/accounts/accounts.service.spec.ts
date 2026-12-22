@@ -6,6 +6,10 @@ import {
   TRANSACTIONS_CATEGORY_FK,
   TRANSACTIONS_TO_ACCOUNT_FK,
 } from '../transactions/entities/transaction.entity';
+import {
+  RECURRING_RULES_ACCOUNT_FK,
+  RecurringRule,
+} from '../recurring/entities/recurring-rule.entity';
 import { IsNull, Not, QueryFailedError } from 'typeorm';
 import { AccountsRepository } from './accounts.repository';
 import { AccountsService } from './accounts.service';
@@ -189,6 +193,34 @@ describe('AccountsService', () => {
         });
       },
     );
+
+    it('dirujuk aturan berulang (cek setelah transaksi, termasuk soft-deleted) → 409 accountHasRecurringRules', async () => {
+      entityManager.exists
+        .mockResolvedValueOnce(false)
+        .mockResolvedValueOnce(true);
+      const error: unknown = await run().catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(ConflictException);
+      expect((error as ConflictException).getResponse()).toMatchObject({
+        code: 'accountHasRecurringRules',
+        attr: 'id',
+      });
+      expect(entityManager.exists).toHaveBeenLastCalledWith(RecurringRule, {
+        withDeleted: true,
+        where: { userId: USER_ID, accountId: ACCOUNT_ID },
+      });
+      expect(entityManager.delete).not.toHaveBeenCalled();
+    });
+
+    it('balapan: 23503 FK aturan berulang saat DELETE → 409 accountHasRecurringRules', async () => {
+      entityManager.delete.mockRejectedValueOnce(
+        pgViolation('23503', RECURRING_RULES_ACCOUNT_FK),
+      );
+      const error: unknown = await run().catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(ConflictException);
+      expect((error as ConflictException).getResponse()).toMatchObject({
+        code: 'accountHasRecurringRules',
+      });
+    });
 
     it('23503 constraint lain (mis. kategori) diteruskan apa adanya', async () => {
       const other = pgViolation('23503', TRANSACTIONS_CATEGORY_FK);
