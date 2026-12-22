@@ -257,7 +257,7 @@ Target desain: DECISIONS D-18, D-19, D-20, D-12 (`refresh_tokens`), D-25. Fondas
 - **Kontrak untuk pemanggil lain:** `provision` tidak menormalisasi dan tidak me-hash; pemanggil wajib mengirim `email`/`username` ternormalisasi (CHECK DB menolak yang tidak) dan `passwordHash` argon2id.
 - **Registrasi modul:** `AppModule` mengimpor `AuthCoreModule`, `AuthModule`, `UsersModule`, `AccountsModule`, `CategoriesModule`. Ini registrasi modul terakhir Sprint 1. Sprint 2 G2 (S2-BE-4) menambah `TransactionsModule` dan `BudgetsModule`; G3 (S2-BE-5) menambah `SyncModule`, `GoalsModule`, dan `AllocationsModule`.
 - **Uji:** unit `user-provisioning.service.spec.ts`; e2e `test/auth.e2e-spec.ts` (register → 11 kategori milik pengguna itu saja; username bentrok tidak menambah baris user/kategori/token; `seedDefaults` dipaksa gagal → rollback penuh dan 500; dua register serentak) dan `test/app.e2e-spec.ts` (smoke lewat `AppModule` asli).
-- **Smoke `AppModule`:** `typeOrmConfig()` asli memuat entitas/migrasi dari `dist` dan DB dev, sehingga `jest.mock('src/database/database')` menggantinya dengan `testTypeOrmOptions` (DB uji, entitas/migrasi dari `src`). Selebihnya `AppModule`, provider global, dan `configureApp` asli. Tes memeriksa 14 rute terlindungi (termasuk `DELETE /me`, `DELETE /accounts/:id`, dan `GET/PUT /budgets/current` dari S2) → 401 `notAuthenticated` (bukan 404 bila modul tidak terdaftar), rute `/auth/*` aktif, rute tak dikenal 404, dan alur register → `/me` → 11 kategori → akun → anggaran (`GET` null, `PUT` mengisi P).
+- **Smoke `AppModule`:** `typeOrmConfig()` asli memuat entitas/migrasi dari `dist` dan DB dev, sehingga `jest.mock('src/database/database')` menggantinya dengan `testTypeOrmOptions` (DB uji, entitas/migrasi dari `src`). Selebihnya `AppModule`, provider global, dan `configureApp` asli. Tes memeriksa 22 rute terlindungi (Sprint 1 + seluruh rute S2: `budgets/current` dan `allocations`, `goals`, `sync/transactions`, `DELETE /accounts/:id`) → 401 `notAuthenticated` (bukan 404 bila modul tidak terdaftar); dokumen OpenAPI yang dibangun dari `AppModule` yang sama harus memuat tepat 22 operasi bertanda `bearer` itu (rute baru yang lupa didaftarkan, atau tanpa `@ApiBearerAuth`, membuat tes gagal), dan selain itu hanya `/auth/*`, rute `/auth/*` aktif, rute tak dikenal 404, dan alur register → `/me` → 11 kategori → akun → anggaran (`GET` null, `PUT` mengisi P).
 
 ### 5.9 Hapus akun `DELETE /me` (F01-5, D-20, D-25, S1-BE-9)
 `MeController.deleteMe` → `UsersService.deleteAccount(userId, password)`. `UsersModule` mengimpor `AuthModule` untuk `PasswordService`, `SessionService.clear`, dan opsi throttler `AuthThrottle()`.
@@ -430,7 +430,7 @@ Seluruh FK `userId → users(id)` di bawah ini `ON DELETE CASCADE` (diverifikasi
 | `goals` | 2 | `userId` | `ON DELETE CASCADE` | ya |
 | `daily_snapshots`, `notification_settings`, push subscription (rencana S3–S4) | 3+ | `userId` | **wajib** `ON DELETE CASCADE` | wajib ya |
 
-**Bukti cascade tabel transaksi (B5, D-30).** FK `transactions → accounts/categories` sengaja `NO ACTION`: akun/kategori yang masih dirujuk tidak bisa dihapus (23503, dasar 409 `accountHasTransactions`), tetapi `DELETE FROM users` meng-cascade ke akun, kategori, transaksi, dan receipt sekaligus tanpa gagal. `test/account-deletion.e2e-spec.ts` menyemai setiap pengguna dengan dua akun, pengeluaran, pemasukan, transfer, penyesuaian, tombstone, dan tiga receipt; menegaskan hapus akun langsung gagal 23503, lalu `DELETE /me` menghasilkan 0 baris di semua tabel (termasuk `transactions` dan `sync_receipts`) dan baris pengguna lain tidak berubah. Cascade tabel perencanaan dibuktikan `test/planning-schema.e2e-spec.ts`.
+**Bukti cascade tabel transaksi (B5, D-30).** FK `transactions → accounts/categories` sengaja `NO ACTION`: akun/kategori yang masih dirujuk tidak bisa dihapus (23503, dasar 409 `accountHasTransactions`), tetapi `DELETE FROM users` meng-cascade ke akun, kategori, transaksi, dan receipt sekaligus tanpa gagal. `test/account-deletion.e2e-spec.ts` menyemai setiap pengguna dengan dua akun, pengeluaran, pemasukan, transfer, penyesuaian, tombstone, dan tiga receipt; menegaskan hapus akun langsung gagal 23503, lalu `DELETE /me` menghasilkan 0 baris di semua tabel (termasuk `transactions` dan `sync_receipts`) dan baris pengguna lain tidak berubah. Tabel perencanaan (`budgets`, `budget_fixed_items`, `category_allocations`, `goals`) ikut dibuktikan di tes yang sama (S2-BE-10; cek cascade yang semula di `test/planning-schema.e2e-spec.ts` dipindahkan ke sini): setiap pengguna disemai satu anggaran dengan satu tagihan tetap (kategori `fixed`) dan satu jatah (kategori `flexible`) serta dua target (utama dan batas belanja yang diarsip), semuanya merujuk kategori bawaan dengan FK `NO ACTION`. Tes memeriksa hitungan **per tabel** (`OWNED_TABLES`: 10 tabel) sebelum dan sesudah `DELETE /me`, termasuk pengguna lain yang utuh, serta satu tes katalog: setiap tabel `public` (selain `migrations`) harus terdaftar di `OWNED_TABLES`, dan tiap tabel selain `users` harus punya tepat satu FK `userId → users` berstatus `ON DELETE CASCADE` (`pg_constraint.confdeltype = c`). Tabel baru yang lupa didaftarkan atau ber-FK non-cascade membuat tes gagal
 
 Tabel tanpa `userId` yang berisi data pengguna tidak boleh ada; tabel referensi global (tanpa data pribadi) dikecualikan.
 
@@ -758,6 +758,7 @@ Setiap tulis berjalan dalam satu `dataSource.transaction`: (1) `lockUserWrites(m
   - utama diarsip atau dihapus → target aktif tertua (`createdAt ASC, id ASC`) dinaikkan; tidak ada lagi → tanpa utama;
   - arsip menurunkan `isPrimary` target itu; membuka arsip tanpa target aktif lain menjadikannya utama, selain itu non-utama (kecuali `isPrimary: true` bersamaan); `archived: true` + `isPrimary: true` → 400 `goalArchived` (`attr: isPrimary`).
 - **Serialisasi:** semua penulisan memegang `lockUserWrites(manager, userId)`, sehingga POST serentak tidak melewati batas 3 dan penggantian utama serentak tidak bertabrakan.
+- **`goalPrimaryConflict` (kode di luar §3.7):** bila `UQ_goals_user_primary` tetap bentrok (23505) walau tulis memegang kunci (penulis yang melewati kunci, atau urutan turunkan → naikkan yang salah), `withPrimaryConflict` (`goal-errors.ts`) memetakannya ke 409 `goalPrimaryConflict` (`attr: isPrimary`, `detail` "Target utama berubah bersamaan. Muat ulang lalu coba lagi.") alih-alih 500; error 23505 lain diteruskan. Kode lain di luar §3.7: `deadlineNotAllowed` (batas belanja bertenggat) dan `goalArchived` (`archived: true` + `isPrimary: true`). FE menampilkan `detail` server untuk ketiganya.
 - **S (D-31, K-6):** `BudgetsService.recomputeSavingsTarget(userId, manager)` dipanggil di transaksi yang sama hanya saat **definisi target utama** berubah: buat target yang menjadi utama, ganti utama, arsip/buka arsip/hapus yang mengubah utama, atau `targetAmount`/`deadline` target utama **berubah nilainya**. Mengirim ulang formulir utuh dengan nilai sama, `savedAmount` saja, atau mengubah target non-utama **tidak** menghitung ulang S.
 - **BR-5 (A-20):** untuk target tabungan, `savingsNeed` (engine) dibandingkan dengan P − T lewat `flexibleFund` (`rejected`, `maxRealistic`) dari anggaran berjalan. Dicek saat: buat, `targetAmount`/`deadline` berubah, dan buka arsip. Tidak dicek saat `savedAmount` saja yang berubah, untuk batas belanja, atau bila `income` null/anggaran belum ada. Gagal → 400 `goalUnrealistic`, `attr: targetAmount`, `detail` memuat `maxRealistic: <angka>`.
 - **Validasi lintas field (§3.6):**
@@ -778,7 +779,9 @@ Setiap tulis berjalan dalam satu `dataSource.transaction`: (1) `lockUserWrites(m
 ### Uji
 `test/goals.e2e-spec.ts` (66 kasus; jam `Date` dibekukan 2027-03-15 12:00 WIB, anggaran lewat rute `/budgets/current` dari `BudgetsModule` yang ikut ter-impor) dan `src/modules/goals/goal-progress.spec.ts` (kemajuan, `estimateSavingsDate`).
 
-## 9. Selisih dokumentasi API (Scalar `/api/iqro`) vs kontrak §2 breakdown (S1-BE-9)
+## 9. Selisih dokumentasi API (Scalar `/api/iqro`) vs kontrak
+
+### 9.1 Sprint 1: vs kontrak §2 breakdown (S1-BE-9)
 Dokumen OpenAPI dihasilkan dari kode (`SwaggerModule.createDocument`) dan dibandingkan dengan kontrak §2 Sprint 1. **Semua 12 baris endpoint (15 operasi) ada dan perilakunya sesuai kontrak** (diuji e2e). Selisih di bawah hanya di **dokumentasi** Scalar, bukan perilaku runtime, kecuali dicatat lain. Kolom "Status": `diperbaiki` = sudah dibereskan di S1-BE-9; `terbuka` = file milik subtask lain/`src/common`, dilaporkan ke tech lead.
 
 | # | Selisih | Dampak | Status |
@@ -795,3 +798,37 @@ Dokumen OpenAPI dihasilkan dari kode (`SwaggerModule.createDocument`) dan diband
 | 10 | Temuan baru: request tanpa body ke endpoint ber-DTO → 500 | Perilaku runtime | **diperbaiki** (`BaseValidationPipe`, tabel §3) |
 
 Cara memeriksa ulang: bangun dokumen dengan `SwaggerModule.createDocument(app, new DocumentBuilder().addBearerAuth().build())` (lihat `main.ts`), atau buka `/api/iqro` pada `pnpm start:dev`.
+
+### 9.2 Sprint 2: vs kontrak §3 breakdown (S2-BE-10)
+Metode: `node dist/main` (aplikasi nyata, `AppModule` penuh, DB dev sendiri, port non-default). Scalar menanamkan dokumen OpenAPI di atribut `data-configuration` pada HTML `/api/iqro`; JSON diekstrak dari sana. Satu skrip uji sekali pakai (tidak di-commit) memanggil semua rute S2 pada server itu (akun baru → anggaran → jatah → pindah → target → akun → sinkron push/ulang/pull → hapus akun → `DELETE /me`), memvalidasi respons nyata terhadap skema OpenAPI (properti wajib/tak dikenal, tipe, `nullable`, enum, `uuid`), dan memeriksa status terdokumentasi. Kontrak (§3 breakdown) tidak diubah.
+
+**Cakupan: lengkap.** Kesebelas operasi S2 (#13–#22, #19 dua operasi) ada di Scalar dengan method, path, dan status sukses sesuai kontrak (200/201/204; `POST /sync/transactions` dan `POST …/allocations/move` 200, bukan 201). Seluruh bentuk `BudgetDto`, `GoalDto`, `AllocationDto`, `FixedItemDto`, `SyncPullMeta`, `AccountDto.balance` di skema = kontrak, dan respons nyata tidak punya properti di luar skema maupun sebaliknya. Semua rute S2 bertanda `bearer` dan dijaga tes `test/app.e2e-spec.ts`.
+
+Selisih di bawah hanya di **dokumentasi** Scalar (perilaku runtime sesuai kontrak, diuji e2e), kecuali dicatat lain. Status `terbuka` = file milik subtask lain/`src/common`, dilaporkan ke tech lead.
+
+| # | Selisih (Scalar vs kontrak/runtime) | Dampak | Status |
+| --- | --- | --- | --- |
+| 1 | `POST /sync/transactions` 200: skema berupa array telanjang `ResponseSyncResultDto[]`; runtime dan kontrak #21 = `{ data: SyncResultDto[] }` (probe: "bukan array (object)") | Klien yang dibangkitkan dari OpenAPI salah membaca respons sinkron | terbuka (`sync.controller.ts`, `@ApiOkResponse`: bungkus dengan envelope `data`) |
+| 2 | `ResponseTransactionDto.toAccountId` dan `categoryId` bertipe `object` (+ `format: uuid`, `nullable`); nilai nyata `string \| null` | Tipe klien hasil generate keliru (`object`) | terbuka (`response-transaction.dto.ts`: `type: 'string'`, `format: 'uuid'`, `nullable: true`) |
+| 3 | `ResponseSyncResultDto.transaction` bertipe `object` tanpa properti (kontrak: `TransactionDto \| null`) | Bentuk baris server di hasil sinkron tak terdokumentasi | terbuka (`$ref` ke `ResponseTransactionDto` + `nullable`) |
+| 4 | `PushSyncDto.operations[]` `items: object` tanpa skema: dua bentuk `SyncOperation` (`data` penuh atau `deleted: true`, `baseVersion`) tidak ada di Scalar (kontrak §3.2) | Bentuk operasi hanya bisa dibaca di §8.4 dan `interfaces/sync-operation.interface.ts`. Sengaja tanpa `ValidateNested` (§8.6), jadi cukup dokumentasi (`oneOf`) | terbuka |
+| 5 | `GET /budgets/current` 200: `data` tidak `nullable`; runtime `{data: null}` sebelum anggaran pertama (kontrak #13) | Klien hasil generate menganggap `data` selalu ada | terbuka (`budgets.controller.ts`/`DetailSwaggerExample`) |
+| 6 | Status 401 tidak terdokumentasi di `GET`/`POST /sync/transactions`, `DELETE /goals/{id}`, `DELETE /accounts/{id}`, padahal dikirim guard (probe: "status tidak terdokumentasi") | FE tidak melihat `notAuthenticated`/`tokenInvalid` di rute itu | terbuka |
+| 7 | Respons 400/404/409 pada `budgets`, `allocations`, `PATCH /goals/{id}` hanya "Bad Request"/"Not Found"/"Conflict" generik dari `basicError()`; kode §3.7 (`budgetNotFound`, `incomeRequired`, `allocationExceedsFund`, `allocationInsufficient`, `allocationSameCategory`, `categoryNotFlexible`, `fixedItemCategoryInvalid`, `savedAmountNotAllowed`) tidak muncul. Kode hanya disebut di ringkasan operasi `POST`/`PATCH /goals`, `DELETE /accounts`, `DELETE /goals`, dan deskripsi sinkron | FE memetakan kode dari kontrak/TECH DOC, bukan Scalar | terbuka (perpanjangan S1 #5/#8) |
+| 8 | Parameter path `id` (`/accounts/{id}`, `/categories/{id}`, `/goals/{id}`) bertipe `string` tanpa `format: uuid`; `categoryId` pada `PUT …/allocations/{categoryId}` sudah ber-`format` | Tidak konsisten; validasi runtime tetap UUID (400) | terbuka |
+| 9 | `GET /goals` `orderBy` contoh `id:DESC,createdAt:ASC`, padahal whitelist `createdAt`/`name` (`id` → 400 `isIn`) | Sama dengan S1 #3 | terbuka (`query-parameter.dto.ts`) |
+| 10 | Deskripsi `BudgetDto.overAllocated` "Σ jatah > F" (kontrak sama); perilaku nyata `allocationTotal > max(F, 0)` | Lihat tabel di bawah | sah, tercatat di §8.5 |
+
+**Selisih perilaku yang sah (kode nyata benar; sudah ada di §8, dikumpulkan di sini sebagai satu daftar untuk FE):**
+
+| Kontrak §3 | Perilaku nyata | Rujukan |
+| --- | --- | --- |
+| `overAllocated`: `allocationTotal > F` | `allocationTotal > max(F, 0)`; Σ jatah 0 tidak pernah `overAllocated`; `F = null` → `false` | §8.5, §8.7 |
+| §3.5: tulis jatah ditolak bila Σ > F | Hanya bila jatah kategori itu **naik**; menurunkan selalu diterima (pengguna `overAllocated` bisa merapikan jatah) | §8.7 |
+| Kode error butir tagihan: `attr` = nama field | Berindeks: `fixedItems[i].amount`, `fixedItems[i].categoryId`, dst.; semua butir dilaporkan sekaligus | §8.5 |
+| Kode §3.7 | Tambahan: `deadlineNotAllowed` (batas belanja bertenggat), `goalArchived` (`archived: true` + `isPrimary: true`), `goalPrimaryConflict` (409, balapan target utama). FE menampilkan `detail` server | §8.8 |
+| Receipt sinkron milik pengguna terhapus | FK `userId` hilang di `sync_receipts` tidak ditangkap `SyncService`; filter global memetakan 23503 `Key (userId)=…` → 401 `tokenInvalid`. FK lain (`transactionId`) tetap 500 | §5.9, §8.6 |
+| `PATCH /goals/{id}` `isPrimary?: true` | `isPrimary: false` → 400 `isIn` | §8.8 |
+| `detail` galat | Sebagian `detail` berbahasa Inggris (mis. `allocationExceedsFund`: "Total allocations would exceed the flexible fund.", pesan class-validator); kode (`code`) tetap kunci pemetaan FE, bukan `detail` | §3 (D-14) |
+
+Cara memeriksa ulang: sama seperti §9.1; untuk rute terlindungi tes `test/app.e2e-spec.ts` memeriksa daftar rute ↔ dokumen OpenAPI.
