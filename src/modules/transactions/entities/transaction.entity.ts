@@ -46,6 +46,8 @@ const sqlList = (values: readonly string[]) =>
 })
 @Index('IDX_transactions_accountId', ['accountId'])
 @Index('IDX_transactions_toAccountId', ['toAccountId'])
+// Kandidat pemicu notifikasi/saran: pengguna dengan transaksi berubah ≤ 10 menit (kontrak S4 §3).
+@Index('IDX_transactions_userId_updatedAt', ['userId', 'updatedAt'])
 @Check('CHK_transactions_amount', `"amount" > 0`)
 @Check('CHK_transactions_type', `"type" IN (${sqlList(TRANSACTION_TYPES)})`)
 @Check(

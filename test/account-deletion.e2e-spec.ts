@@ -62,6 +62,9 @@ const OWNED_TABLES = [
   'goals',
   'daily_snapshots',
   'recurring_rules',
+  'advice_log',
+  'push_subscriptions',
+  'notification_log',
 ] as const;
 
 type OwnedTable = (typeof OWNED_TABLES)[number];
@@ -80,8 +83,9 @@ interface Actor {
  * `loginAgain` menambah satu). S2: akun kedua; lima transaksi (pengeluaran, pemasukan, transfer,
  * penyesuaian, satu tombstone); tiga receipt sinkron; satu anggaran dengan satu tagihan tetap dan
  * satu jatah; dua target (tabungan utama dan batas belanja yang diarsip). S3: dua snapshot harian,
- * dua aturan berulang (aktif dan dijeda), satu transaksi `recurring` hasil aturan. Akun dan
- * kategori yang dirujuk transaksi, tagihan, jatah, dan aturan berulang memakai FK `NO ACTION`
+ * dua aturan berulang (aktif dan dijeda), satu transaksi `recurring` hasil aturan. S4: saran,
+ * langganan push, dan log notifikasi terdaftar dengan semaian 0 (disemai di integrasi BE-8).
+ * Akun/kategori yang dirujuk transaksi, tagihan, jatah, dan aturan berulang memakai FK `NO ACTION`
  * (D-30): `DELETE /me` tetap harus menghapus semuanya dalam satu `DELETE FROM users` (B5).
  */
 const SEEDED: Rows = {
@@ -97,6 +101,9 @@ const SEEDED: Rows = {
   goals: 2,
   daily_snapshots: 2,
   recurring_rules: 2,
+  advice_log: 0,
+  push_subscriptions: 0,
+  notification_log: 0,
 };
 
 const EMPTY: Rows = Object.fromEntries(

@@ -1,11 +1,26 @@
 import { Exclude } from 'class-transformer';
 import { BaseEntity } from 'src/common/bases/base.entity';
 import { USERNAME_PATTERN } from 'src/common/validators/username.validator';
+import {
+  DEFAULT_NOTIFICATION_SETTINGS,
+  type NotificationSettings,
+} from 'src/modules/notifications/interfaces/notification-settings.interface';
 import { Check, Column, Entity, Unique } from 'typeorm';
 
 /** Nama constraint unik; dipakai untuk memetakan 23505 ke `emailTaken` / `usernameTaken`. */
 export const USERS_EMAIL_UNIQUE = 'UQ_users_email';
 export const USERS_USERNAME_UNIQUE = 'UQ_users_username';
+
+/**
+ * Teks `jsonb` kanonik Postgres untuk objek datar (kunci urut panjang lalu byte, `": "`, `", "`),
+ * sama dengan `column_default` yang dibaca TypeORM. Tanpa ini `pnpm mg` selalu menghasilkan
+ * `ALTER ... SET DEFAULT` palsu untuk `notificationSettings`.
+ */
+const pgJsonbText = (value: Readonly<NotificationSettings>) =>
+  `{${Object.entries(value as Record<string, boolean | number>)
+    .sort(([a], [b]) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0))
+    .map(([key, item]) => `"${key}": ${item}`)
+    .join(', ')}}`;
 
 @Entity('users')
 @Unique(USERS_EMAIL_UNIQUE, ['email'])
@@ -52,4 +67,21 @@ export class User extends BaseEntity {
   /** Tanggal lokal `YYYY-MM-DD` mulai berlakunya `pendingTimezone` (besok menurut zona saat diminta). */
   @Column({ type: 'date', nullable: true })
   pendingTimezoneEffectiveOn: string | null;
+
+  /**
+   * Pengaturan notifikasi (F10-3, kontrak S4 §2). Default DB = `DEFAULT_NOTIFICATION_SETTINGS`;
+   * bentuk tidak di-CHECK di DB, divalidasi aplikasi saat `PUT /me/notification-settings`.
+   */
+  @Column({
+    type: 'jsonb',
+    default: () => `'${pgJsonbText(DEFAULT_NOTIFICATION_SETTINGS)}'`,
+  })
+  notificationSettings: NotificationSettings;
+
+  /**
+   * Tanggal lokal `YYYY-MM-DD` saat `income` pertama kali terisi (K-S4-6, kontrak S4 §7); sekali
+   * terisi tidak berubah. Batas bawah semua pembaca/pembuat snapshot; `null` = belum dilacak.
+   */
+  @Column({ type: 'date', nullable: true })
+  trackingStartOn: string | null;
 }
