@@ -595,48 +595,4 @@ describe('Skema perencanaan: budgets, budget_fixed_items, category_allocations, 
       });
     });
   });
-
-  describe('hapus pengguna (cascade, D-15/D-20)', () => {
-    async function seed(owner: User): Promise<void> {
-      const flexible = await createCategory(ds, { userId: owner.id });
-      const fixed = await createCategory(ds, { userId: owner.id });
-      const budget = await createBudget(ds, {
-        userId: owner.id,
-        income: 8_000_000,
-      });
-      await createFixedItem(ds, {
-        userId: owner.id,
-        budgetId: budget.id,
-        categoryId: fixed.id,
-        dueDay: 5,
-      });
-      await createAllocation(ds, {
-        userId: owner.id,
-        budgetId: budget.id,
-        categoryId: flexible.id,
-      });
-      await createGoal(ds, { userId: owner.id, isPrimary: true });
-    }
-
-    it('DELETE users → 0 baris di keempat tabel (walau kategori dirujuk NO ACTION), pengguna lain utuh', async () => {
-      await seed(user);
-      await seed(other);
-
-      await ds.query(`DELETE FROM "users" WHERE "id" = $1`, [user.id]);
-
-      for (const table of [
-        'budgets',
-        'budget_fixed_items',
-        'category_allocations',
-        'goals',
-        'categories',
-      ]) {
-        expect([table, await count(table, user.id)]).toEqual([table, 0]);
-      }
-      expect(await count('budgets', other.id)).toBe(1);
-      expect(await count('budget_fixed_items', other.id)).toBe(1);
-      expect(await count('category_allocations', other.id)).toBe(1);
-      expect(await count('goals', other.id)).toBe(1);
-    });
-  });
 });

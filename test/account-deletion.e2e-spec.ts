@@ -7,6 +7,7 @@ import { AuthModule } from 'src/modules/auth/auth.module';
 import { CategoriesModule } from 'src/modules/categories/categories.module';
 import { DEFAULT_CATEGORIES } from 'src/modules/categories/categories.service';
 import { Categories } from 'src/modules/categories/entities/categories.entity';
+import { GoalType } from 'src/modules/goals/enums/goal-type.enum';
 import { SyncReceipt } from 'src/modules/sync/entities/sync-receipt.entity';
 import { TransactionSource } from 'src/modules/transactions/enums/transaction-source.enum';
 import { TransactionType } from 'src/modules/transactions/enums/transaction-type.enum';
@@ -19,6 +20,12 @@ import { DataSource } from 'typeorm';
 import { createTestApp } from './utils/app';
 import { signAccessToken } from './utils/auth';
 import { createAccount, createTransaction } from './utils/factories';
+import {
+  createAllocation,
+  createBudget,
+  createFixedItem,
+  createGoal,
+} from './utils/planning-factories';
 
 interface ErrorBody {
   type: string;
@@ -29,14 +36,25 @@ interface SessionBody {
   data: { accessToken: string; user: { id: string; email: string } };
 }
 
-interface Rows {
-  users: number;
-  refreshTokens: number;
-  accounts: number;
-  categories: number;
-  transactions: number;
-  syncReceipts: number;
-}
+/**
+ * Semua tabel milik pengguna (peta §7.6 TECH DOC). Tabel baru wajib ditambahkan di sini dan di
+ * `SEEDED`: tes katalog di bawah gagal bila ada tabel `public` yang belum terdaftar.
+ */
+const OWNED_TABLES = [
+  'users',
+  'refresh_tokens',
+  'accounts',
+  'categories',
+  'transactions',
+  'sync_receipts',
+  'budgets',
+  'budget_fixed_items',
+  'category_allocations',
+  'goals',
+] as const;
+
+type OwnedTable = (typeof OWNED_TABLES)[number];
+type Rows = Record<OwnedTable, number>;
 
 interface Actor {
   id: string;
@@ -47,12 +65,29 @@ interface Actor {
 }
 
 /**
- * Data S2 yang disemai `signUp` untuk setiap pengguna: akun kedua, lima transaksi (pengeluaran,
- * pemasukan, transfer, penyesuaian, dan satu tombstone) dan tiga receipt sinkron. Akun dan
- * kategori yang dirujuk transaksi memakai FK `NO ACTION` (D-30): `DELETE /me` tetap harus
+ * Data yang disemai `signUp` untuk setiap pengguna, per tabel (satu sesi refresh dari register;
+ * `loginAgain` menambah satu). S2: akun kedua; lima transaksi (pengeluaran, pemasukan, transfer,
+ * penyesuaian, satu tombstone); tiga receipt sinkron; satu anggaran dengan satu tagihan tetap dan
+ * satu jatah; dua target (tabungan utama dan batas belanja yang diarsip). Akun dan kategori yang
+ * dirujuk transaksi, tagihan, dan jatah memakai FK `NO ACTION` (D-30): `DELETE /me` tetap harus
  * menghapus semuanya dalam satu `DELETE FROM users` (B5).
  */
-const SEEDED = { accounts: 2, transactions: 5, syncReceipts: 3 } as const;
+const SEEDED: Rows = {
+  users: 1,
+  refresh_tokens: 1,
+  accounts: 2,
+  categories: DEFAULT_CATEGORIES.length,
+  transactions: 5,
+  sync_receipts: 3,
+  budgets: 1,
+  budget_fixed_items: 1,
+  category_allocations: 1,
+  goals: 2,
+};
+
+const EMPTY: Rows = Object.fromEntries(
+  OWNED_TABLES.map((table) => [table, 0]),
+) as Rows;
 
 const ALLOWED_ORIGIN = 'http://localhost:3000';
 const ANY_STRING: unknown = expect.any(String);
@@ -114,6 +149,7 @@ describe('Hapus akun DELETE /me (e2e)', () => {
       data.user.id,
       (account.body as { data: { id: string } }).data.id,
     );
+    await seedPlanning(data.user.id);
 
     return {
       id: data.user.id,
@@ -179,6 +215,31 @@ describe('Hapus akun DELETE /me (e2e)', () => {
     ]);
   }
 
+  /** Anggaran + tagihan tetap + jatah + dua target; merujuk kategori bawaan pengguna (NO ACTION). */
+  async function seedPlanning(userId: string): Promise<void> {
+    const categories = ds.getRepository(Categories);
+    const rent = await categories.findOneByOrFail({ userId, name: 'Sewa' });
+    const food = await categories.findOneByOrFail({ userId, name: 'Makan' });
+    const budget = await createBudget(ds, { userId, income: 8_000_000 });
+    await createFixedItem(ds, {
+      userId,
+      budgetId: budget.id,
+      categoryId: rent.id,
+      dueDay: 5,
+    });
+    await createAllocation(ds, {
+      userId,
+      budgetId: budget.id,
+      categoryId: food.id,
+    });
+    await createGoal(ds, { userId, isPrimary: true });
+    await createGoal(ds, {
+      userId,
+      type: GoalType.SPENDING_CAP,
+      archivedAt: new Date(),
+    });
+  }
+
   /** Sesi tambahan (family refresh token kedua) lewat login. */
   async function loginAgain(actor: Actor): Promise<string> {
     const res = await request(http)
@@ -196,21 +257,16 @@ describe('Hapus akun DELETE /me (e2e)', () => {
   }
 
   async function rowsOf(userId: string): Promise<Rows> {
-    const count = async (table: string, column: string): Promise<number> => {
+    const rows = { ...EMPTY };
+    for (const table of OWNED_TABLES) {
+      const column = table === 'users' ? 'id' : 'userId';
       const [row] = await ds.query<{ n: number }[]>(
         `SELECT count(*)::int AS n FROM "${table}" WHERE "${column}" = $1`,
         [userId],
       );
-      return row.n;
-    };
-    return {
-      users: await count('users', 'id'),
-      refreshTokens: await count('refresh_tokens', 'userId'),
-      accounts: await count('accounts', 'userId'),
-      categories: await count('categories', 'userId'),
-      transactions: await count('transactions', 'userId'),
-      syncReceipts: await count('sync_receipts', 'userId'),
-    };
+      rows[table] = row.n;
+    }
+    return rows;
   }
 
   const deleteMe = (
@@ -236,6 +292,33 @@ describe('Hapus akun DELETE /me (e2e)', () => {
     ]);
   };
 
+  describe('peta tabel milik pengguna (§3.1, §7.6)', () => {
+    it('semua tabel public terdaftar di OWNED_TABLES dan FK userId-nya ON DELETE CASCADE', async () => {
+      const tables = await ds.query<{ table_name: string }[]>(
+        `SELECT table_name FROM information_schema.tables
+         WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+           AND table_name NOT IN ('migrations', 'typeorm_metadata')`,
+      );
+      expect(tables.map((t) => t.table_name).sort()).toEqual(
+        [...OWNED_TABLES].sort(),
+      );
+
+      // FK dari kolom `userId` ke `users`: satu per tabel selain `users`, semuanya CASCADE ('c').
+      const fks = await ds.query<{ tbl: string; action: string }[]>(
+        `SELECT c.conrelid::regclass::text AS tbl, c.confdeltype AS action
+         FROM pg_constraint c
+         JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
+         WHERE c.contype = 'f' AND c.confrelid = 'public.users'::regclass
+           AND a.attname = 'userId'`,
+      );
+      expect(fks.sort((a, b) => (a.tbl < b.tbl ? -1 : 1))).toEqual(
+        OWNED_TABLES.filter((table) => table !== 'users')
+          .sort()
+          .map((tbl) => ({ tbl, action: 'c' })),
+      );
+    });
+  });
+
   describe('sandi benar', () => {
     it('204, menghapus seluruh baris milik pengguna, dan data pengguna lain utuh', async () => {
       const victim = await signUp('korban');
@@ -246,12 +329,8 @@ describe('Hapus akun DELETE /me (e2e)', () => {
         .getRepository(User)
         .findOneByOrFail({ id: bystander.id });
       expect(await rowsOf(victim.id)).toEqual({
-        users: 1,
-        refreshTokens: 2,
-        accounts: SEEDED.accounts,
-        categories: DEFAULT_CATEGORIES.length,
-        transactions: SEEDED.transactions,
-        syncReceipts: SEEDED.syncReceipts,
+        ...SEEDED,
+        refresh_tokens: 2,
       });
 
       const res = await deleteMe(victim.accessToken, {
@@ -260,23 +339,10 @@ describe('Hapus akun DELETE /me (e2e)', () => {
 
       expect(res.status).toBe(204);
       expect(res.text).toBe('');
-      expect(await rowsOf(victim.id)).toEqual({
-        users: 0,
-        refreshTokens: 0,
-        accounts: 0,
-        categories: 0,
-        transactions: 0,
-        syncReceipts: 0,
-      });
+      // Per tabel (ekspektasi `toEqual` menyebut nama tabel yang tertinggal bila gagal).
+      expect(await rowsOf(victim.id)).toEqual(EMPTY);
       expect(await rowsOf(bystander.id)).toEqual(bystanderBefore);
-      expect(bystanderBefore).toEqual({
-        users: 1,
-        refreshTokens: 1,
-        accounts: SEEDED.accounts,
-        categories: DEFAULT_CATEGORIES.length,
-        transactions: SEEDED.transactions,
-        syncReceipts: SEEDED.syncReceipts,
-      });
+      expect(bystanderBefore).toEqual(SEEDED);
       await expect(
         ds.getRepository(User).findOneByOrFail({ id: bystander.id }),
       ).resolves.toEqual(bystanderUser);
@@ -293,14 +359,7 @@ describe('Hapus akun DELETE /me (e2e)', () => {
       ]);
 
       expect([first.status, second.status]).toEqual([204, 204]);
-      expect(await rowsOf(victim.id)).toEqual({
-        users: 0,
-        refreshTokens: 0,
-        accounts: 0,
-        categories: 0,
-        transactions: 0,
-        syncReceipts: 0,
-      });
+      expect(await rowsOf(victim.id)).toEqual(EMPTY);
       expect(await rowsOf(bystander.id)).toEqual(bystanderBefore);
     });
 
@@ -316,24 +375,14 @@ describe('Hapus akun DELETE /me (e2e)', () => {
       await expect(
         ds.query('DELETE FROM "categories" WHERE "userId" = $1', [victim.id]),
       ).rejects.toMatchObject({ driverError: { code: '23503' } });
-      expect(await rowsOf(victim.id)).toMatchObject({
-        accounts: SEEDED.accounts,
-        transactions: SEEDED.transactions,
-      });
+      expect(await rowsOf(victim.id)).toEqual(SEEDED);
 
       const res = await deleteMe(victim.accessToken, {
         password: victim.password,
       });
 
       expect(res.status).toBe(204);
-      expect(await rowsOf(victim.id)).toEqual({
-        users: 0,
-        refreshTokens: 0,
-        accounts: 0,
-        categories: 0,
-        transactions: 0,
-        syncReceipts: 0,
-      });
+      expect(await rowsOf(victim.id)).toEqual(EMPTY);
     });
 
     it('baris users benar-benar hilang (hard delete, bukan deletedAt)', async () => {
