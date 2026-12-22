@@ -252,7 +252,7 @@ Onboarding (F02) terbuka otomatis satu kali untuk pengguna tanpa anggaran. Setia
 ### D-35 — Transfer antar akun masuk Sprint 2 (K-10; BERLAKU)
 Transfer = **satu** transaksi `type = 'transfer'` (bukan pengeluaran dan pemasukan), tidak berkategori, tidak masuk U. Rumus saldo F04-4: `saldo = openingBalance + Σincome − Σexpense − Σtransfer(asal) + Σtransfer(tujuan)` atas baris `deletedAt IS NULL`; penyesuaian dihitung sebagai income/expense. BE dan FE penuh (form di layar Akun, bisa offline lewat outbox).
 
-### D-36 — Satu jalur tulis transaksi: sync (K-11; BERLAKU)
+### D-36 — Satu jalur tulis transaksi: sync (K-11; BERLAKU; REST tidak dibuat sama sekali, D-57)
 Semua penulisan transaksi dari FE lewat outbox dan `POST /sync/transactions`, baik online maupun offline, sehingga perilakunya identik. REST `GET/POST/PATCH/DELETE /transactions` (PRD §10) **tidak dibuat** di Sprint 2; ditunda ke Sprint 4 saat laporan dan ekspor CSV (F10) membutuhkannya. FE membaca dari cermin lokal yang diisi `GET /sync/transactions`.
 
 ### D-37 — Navigasi bawah lima slot (K-12; BERLAKU)
@@ -311,7 +311,7 @@ Keputusan pelaksanaan fase 2–3 Sprint 3 di bawah diambil saat implementasi dan
 - Hapus per batch 1000 baris, tiap batch commit sendiri. Tanpa indeks baru pada `createdAt`/`expiresAt` (pindai tabel per batch diterima untuk skala MVP; indeks butuh migrasi bila tabel membesar).
 - Konsekuensi yang diterima: operasi sinkron yang dikirim ulang > 90 hari kemudian diproses ulang writer (create → `conflict`), bukan `duplicate`; token rotasi lama yang dipakai lagi > 7 hari setelah kedaluwarsa → `refreshTokenInvalid` tanpa mencabut family.
 
-### D-47 — Snapshot tanggal tanpa `income` diisi mundur (S3-BE-2; BATASAN DITERIMA, perbaikan S4)
+### D-47 — Snapshot tanggal tanpa `income` diisi mundur (S3-BE-2; BATASAN DITERIMA; DITUTUP oleh D-56)
 - Tanggal yang dilewati karena anggarannya belum punya `income` tidak ditandai. Bila `income` diisi belakangan, langkah snapshot membuat snapshot tanggal-tanggal itu dengan F saat dibuat (U_prev/s tetap per tanggal). Tanggal tanpa baris anggaran sama sekali tidak pernah mendapat snapshot (A-S3-8).
 - Dampak: laporan S4 bisa menampilkan hari "hijau" sebelum pengguna mengisi pemasukan. Tidak diperbaiki di S3: tidak ada pembaca snapshot lampau di S3 (FE tidak memanggil `GET /daily-limit?date=` lampau) dan belum ada data produksi.
 - Perbaikan (mis. kolom `incomeSetOn` + batas bawah tanggal kandidat) dikerjakan di S4 bersama F10, sebelum uji coba, karena definisi "hari yang dilacak" ditentukan kebutuhan laporan.
@@ -331,7 +331,56 @@ Keputusan pelaksanaan fase 2–3 Sprint 3 di bawah diambil saat implementasi dan
 ### D-51 — Zona yang tidak dikenal PostgreSQL dilewati worker transaksi berulang (BERLAKU, merinci D-45)
 - Kueri kandidat `generateDue` hanya mengevaluasi `AT TIME ZONE` untuk pengguna yang `users.timezone`-nya ada di `pg_timezone_names` (tanpa beda huruf); pengguna lain dilewati, dicatat `warn` dengan `userId` sekali per putaran bila punya aturan aktif, dan dihitung di `GenerateDueResult.unsupportedTimezone`. Aturannya tidak diubah dan diproses (dengan penyusulan biasa) begitu zonanya valid. Validasi API (`@IsTimeZone()`, ICU Node) tidak diubah.
 
-## I. Masih terbuka (butuh input)
+## I. Keputusan Gate Sprint 4 (BERLAKU, 2026-12-22)
+
+Pengguna menyetujui kontrak `docs/contracts/sprint4.md` (termasuk revisi lead: migrasi tidak menghapus snapshot), skema (G-SKEMA), dependensi `web-push` (G-DEP), env VAPID (G-ENV), perubahan PWA (G-INFRA), dan **semua rekomendasi** K-S4-1..8 (`docs/plan/sprint4.md` §3). `K-S4-n` memetakan butir ke pertanyaan gerbang; `A-S4-n` = keputusan kecil rencana S4.
+
+### D-52 — Web Push lewat pustaka `web-push` (K-S4-1a; BERLAKU)
+- Enkripsi muatan (aes128gcm) dan JWT VAPID memakai `web-push` (+ `@types/web-push`), bukan kripto buatan sendiri.
+- Versi **3.6.x** (CommonJS). `web-push@4.0.0` hanya ESM (`"type": "module"`) dan tidak bisa di-`require` dari build CommonJS Nest maupun Jest (ts-jest CJS); naik ke 4.x menunggu repo pindah ke ESM.
+- Muatan `{kind, title, body, url, tag}`, TTL 6 jam, urgency `normal` (kontrak S4 §2.1, A-S4-3).
+
+### D-53 — Kunci VAPID lewat env, opsional, diisi bersama (G-ENV; BERLAKU)
+- `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` (rahasia), `VAPID_SUBJECT`: ketiganya diisi bersama atau dikosongkan bersama; selain itu API gagal start dengan pesan yang menyebut variabel yang kosong. Kosong semua = Web Push mati, aplikasi lain normal (`GET /push/config` → `null`, langganan → 503 `pushNotConfigured`, langkah notifikasi worker dilewati).
+- Validasi bentuk: kunci base64url 87/43 karakter (keluaran `web-push generate-vapid-keys`), subjek `mailto:` atau `https://`. Pesan validasi tidak pernah memuat nilai env; kunci privat tidak boleh masuk log, respons, atau repo.
+- Kunci dev lokal dibuat engineer di `.env` (ter-ignore). Kunci produksi dibuat dan disimpan pemilik proyek di env deploy (T-5). Mengganti pasangan kunci memutus semua langganan lama.
+
+### D-54 — Penangan push di service worker lewat `importScripts` (K-S4-2a; BERLAKU)
+FE tetap `generateSW`; penangan `push` dan `notificationclick` di berkas statis `public/push-handler.js` yang dimuat `workbox.importScripts`. Precache dan alur pembaruan (A-8) tidak berubah. `notificationclick` hanya membuka `url` sesama origin.
+
+### D-55 — Pemicu peringatan 80%/100% oleh worker polling (K-S4-3a; BERLAKU)
+- Tidak ada hook di jalur tulis transaksi. Tiap tick, kandidat = pengguna berlangganan dengan transaksi yang `updatedAt`-nya ≤ 10 menit (indeks baru `transactions(userId, updatedAt)`); status hari ini dihitung live sama dengan `GET /daily-limit`. Keterlambatan ≤ 5 menit diterima; sinkron offline yang datang telat tetap memicu.
+- Satu kali per jenis per hari lokal; bila 100% tercapai tanpa 80% pernah terkirim, hanya `limit100` dikirim dan `limit80` ditandai terkirim.
+
+### D-56 — Hari yang dilacak: `users.trackingStartOn` (K-S4-6a; BERLAKU, menutup D-47)
+- `trackingStartOn` = tanggal lokal (zona efektif) saat `income` pertama kali terisi pada anggaran mana pun; sekali terisi tidak berubah. Diisi `PUT /budgets/current` (dan penyalinan periode bila baris pertama langsung berpemasukan).
+- Batas bawah `date ≥ trackingStartOn` dipakai **semua** pembaca dan pembuat snapshot: `generateMissing`, `GET /daily-limit?date=` (di bawah batas → 404 `snapshotNotFound`), laporan (`days`), aturan saran R01. `null` = tidak ada snapshot yang dibuat maupun dibaca.
+- Migrasi `CreateSprint4` hanya mengisi `trackingStartOn` pengguna yang sudah punya anggaran ber-`income` (= `periodStart` terawal anggaran itu). **Tidak ada baris yang dihapus**: snapshot lama hasil pengisian mundur D-47 tetap di tabel tetapi tidak dibaca, sehingga `down` aman dan perilaku yang terlihat pengguna sama dengan bila snapshot itu dihapus.
+
+### D-57 — REST `/transactions` dan `GET /dashboard` tidak dibuat (K-S4-5a; BERLAKU, PENGECUALIAN PRD §10)
+`GET/POST/PATCH/DELETE /transactions` dan `GET /dashboard` dari PRD §10 tidak dibuat. Tidak ada pemakai: FE offline-first membaca cermin lokal (D-36), laporan dan CSV menarik langsung dari tabel, ringkasan malam memakai fungsi internal yang sama dengan `GET /daily-limit`. Mengurangi permukaan API dan dua kontrak yang harus dijaga. Menutup penundaan "ke Sprint 4" di D-36.
+
+### D-58 — Mesin saran R01–R05 dievaluasi worker (K-S4-4a, K-S4-8a; BERLAKU)
+- Rumus dan pesan sesuai kontrak S4 §4.1 (fungsi murni di BE; FE tidak menghitung saran). Maks 2 saran per hari lokal, aturan yang sama tidak dibuat ulang dalam 3 hari, prioritas R05, R01, R03, R04, R02. Semua butuh `income` terisi.
+- Evaluasi: sekali per hari lokal setelah snapshot (tick pertama ≥ 00:10 lokal), sekali lagi ≥ 18:00 lokal (R02), dan setelah transaksi besar (`updatedAt` ≤ 10 menit dan `amount·2 > limit`). Idempoten lewat unik `advice_log(userId, ruleCode, shownOn)`.
+- Umpan balik `helpful|not_helpful` tersimpan di `advice_log` dan dapat ditimpa. Ambang disetel ulang setelah uji coba (PRD §12).
+
+### D-59 — Notifikasi at-most-once: klaim log sebelum kirim (K-S4-8a; BERLAKU)
+Setiap notifikasi terjadwal diklaim dulu (`INSERT … ON CONFLICT ("userId", "kind", "refKey") DO NOTHING` di `notification_log`), baru dikirim. Kegagalan kirim dicatat dan **tidak diulang**; respons 404/410 menghapus langganan. Mencegah spam saat layanan push atau worker bermasalah; harga yang diterima: notifikasi bisa hilang sesekali.
+
+### D-60 — "Tabungan tercapai" di laporan (K-S4-7a; BERLAKU)
+`savings.achieved = min(target, max(0, income − fixedTotal − flexibleSpent))`: sisa pemasukan setelah tagihan tetap dan belanja fleksibel, dibatasi target. Bukan saldo tabungan nyata (tidak ada transaksi setoran). Periode berjalan = angka sementara (belanja s/d hari ini), final saat `isComplete`.
+
+### D-61 — Keputusan kecil Sprint 4 yang mengubah perilaku (A-S4; BERLAKU)
+- **A-S4-1** Endpoint langganan push hanya `https`, port 443, tanpa kredensial URL, host berakhiran daftar layanan push di kode (FCM, Mozilla, Windows, Apple); selain itu 400 `pushEndpointNotAllowed` (cegah SSRF).
+- **A-S4-2** Endpoint unik global; mendaftarkan endpoint milik pengguna lain memindahkannya ke pendaftar terakhir. Maks 10 langganan per pengguna, yang tertua dihapus.
+- **A-S4-3** TTL 6 jam, urgency `normal`; ringkasan malam hanya dalam 3 jam sejak `summaryHour`; pengingat tagihan 08:00–12:00 lokal, satu notifikasi per hari (maks 3 butir), tidak diulang per `ruleId:dueOn`.
+- **A-S4-4** Laporan dan ekspor hanya online. CSV: BOM UTF-8, `\r\n`, awalan `'` untuk sel berawalan `= + - @ tab CR`, maks 50.000 baris dan 366 hari.
+- **A-S4-5** Saran dan pengaturan notifikasi tidak dibaca offline.
+- **A-S4-6** Pembersihan harian ditambah: `notification_log.sentOn` > 60 hari, `advice_log.shownOn` > 180 hari.
+- **A-S4-7** Pengguna tanpa `income` tidak mendapat saran maupun notifikasi.
+
+## J. Masih terbuka (butuh input)
 
 | ID | Butuh | Dampak jika belum ada |
 | --- | --- | --- |
@@ -339,4 +388,4 @@ Keputusan pelaksanaan fase 2–3 Sprint 3 di bawah diambil saat implementasi dan
 | T-2 | Domain produksi FE + API yang same-site | Cookie refresh HttpOnly tidak terkirim lintas site |
 | T-3 | Kebijakan privasi & penanggung jawab UU PDP | Rilis publik tertahan |
 | T-4 | Desain Figma | UI mengikuti boilerplate + prinsip UX PRD §8. `breakdown-task` menandai ⚠ |
-| T-5 | Kunci VAPID (Sprint 4) | Web Push belum bisa diuji |
+| T-5 | Kunci VAPID produksi (Sprint 4, D-53) | Web Push mati di produksi (`vapidPublicKey: null`); kunci dev lokal cukup untuk uji |

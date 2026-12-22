@@ -30,13 +30,16 @@ src/
     daily-limit/ # entitas DailySnapshot + enum status (S3-BE-1, §7.12); GET /daily-limit dan SnapshotService (S3-BE-2, §8.10)
     recurring/   # entitas RecurringRule + enum (S3-BE-1, §7.13); CRUD, upcoming, schedule.ts, occurrence.ts, generateDue (S3-BE-3, §8.11)
     jobs/        # JobsModule: SchedulerRunner (tick 5 menit, 3 langkah), CleanupService (03:00 UTC), advisory-lock.ts (S3-BE-1/7, §8.9)
+    advice/      # entitas AdviceLog + enum kode aturan dan umpan balik (S4-BE-1, §7.15)
+    notifications/ # entitas PushSubscription, NotificationLog, enum jenis, interfaces/notification-settings (S4-BE-1, §7.16–§7.17)
   shared/
     budget-engine/  # engine batas harian (kanonik, D-07)
 scripts/
   lzn-module.exp    # driver non-interaktif `lzn module`
 test/
   setup-e2e.ts      # default env e2e (DB uji, secret uji)
-  utils/            # app.ts (createTestApp), auth.ts (signAccessToken), factories.ts, planning-factories.ts, sprint3-factories.ts
+  utils/            # app.ts (createTestApp), auth.ts (signAccessToken), factories.ts, planning-factories.ts,
+                    # sprint3-factories.ts, sprint4-factories.ts
 docker/
   postgres/initdb/  # init script Postgres (membuat DB keuangan_test pada volume baru)
 ```
@@ -123,9 +126,14 @@ ERROR [ExceptionHandler] Error: Konfigurasi environment tidak valid (lihat .env.
 | `THROTTLE_AUTH_TTL_SECONDS` | – | `60` | int ≥ 1 |
 | `DATABASE_HOST/PORT/USERNAME/PASSWORD/NAME` | – | lihat `.env.example` | `DATABASE_PORT` int |
 | `SCHEDULER_ENABLED` | – | `true` | `true`/`false`; `false` mematikan kedua cron worker (tick 5 menit dan pembersihan 03:00 UTC, §8.9). `SchedulerRunner.run(now)`/`CleanupService.run(now)` tetap bisa dipanggil langsung (uji) |
+| `VAPID_PUBLIC_KEY` | – | kosong (Web Push mati) | base64url 87 karakter (`web-push generate-vapid-keys`); dikirim ke klien lewat `GET /push/config` (S4) |
+| `VAPID_PRIVATE_KEY` | – | kosong | **rahasia**; base64url 43 karakter. Tidak pernah masuk log, respons, maupun pesan validasi |
+| `VAPID_SUBJECT` | – | kosong | `mailto:…` atau `https://…` (kontak pemilik server untuk layanan push, RFC 8292) |
 | `NODE_ENV`, `DSN_SENTRY` | – | – | tidak divalidasi |
 
 Catatan: `src/database/database.ts` (CLI migrasi `pnpm mg`/`pnpm mr`) memakai `ConfigModule.forRoot()` **tanpa** validasi env app, jadi migrasi cukup butuh `DATABASE_*` (tidak menuntut `JWT_ACCESS_SECRET`).
+
+**Web Push / VAPID (S4, kontrak S4 §10, D-53).** Ketiga `VAPID_*` diisi bersama atau dikosongkan bersama: begitu salah satu terisi, ketiganya divalidasi (`@ValidateIf`), dan yang kosong dilaporkan `wajib diisi bila salah satu VAPID_* diisi`. Semua kosong = Web Push mati (`GET /push/config` → `vapidPublicKey: null`, langganan → 503 `pushNotConfigured`, langkah notifikasi worker dilewati); aplikasi lain tetap normal. Kunci dibuat sekali dengan `pnpm exec web-push generate-vapid-keys --json`: kunci dev lokal di `.env` (ter-ignore), kunci produksi milik pemilik proyek di env deploy (T-5). Mengganti pasangan kunci membuat semua langganan lama tidak valid (klien harus berlangganan ulang).
 
 ### 4.2 Bootstrap HTTP
 `configureApp(app)` (`src/bootstrap/configure-app.ts`) dipanggil `main.ts` **dan** harness e2e agar perilakunya sama:
@@ -363,12 +371,15 @@ Migrasi `src/database/migrations/1797834267529-CreateUsers.ts`.
 | `periodStartDay` | smallint | default 1, `CHECK CHK_users_period_start_day` (1..31, D-06) |
 | `pendingTimezone` | varchar(64) null | zona IANA yang menunggu diterapkan worker (D-40, S3) |
 | `pendingTimezoneEffectiveOn` | date null | tanggal lokal mulai berlaku. `CHECK CHK_users_pending_timezone`: keduanya null atau keduanya terisi |
+| `notificationSettings` | jsonb | NOT NULL, DEFAULT `{"limit80":true,"limit100":true,"dailySummary":true,"summaryHour":20,"billReminder":true}` (S4, kontrak S4 §2). Tanpa CHECK bentuk: divalidasi aplikasi (`PUT /me/notification-settings`) |
+| `trackingStartOn` | date null | tanggal lokal `income` pertama kali terisi (K-S4-6, D-56); sekali terisi tidak berubah |
 
 - **Keunikan username/email** memakai unique constraint biasa (`UQ_users_username`, `UQ_users_email`), **bukan** indeks unik `lower(...)` seperti rencana awal. Setara karena CHECK memaksa nilai tersimpan lowercase; aplikasi wajib menormalisasi (`normalizeUsername`, email `trim().toLowerCase()`) sebelum menyimpan/mencari.
 - Nama constraint unik diekspor dari `user.entity.ts` (`USERS_EMAIL_UNIQUE`, `USERS_USERNAME_UNIQUE`) untuk memetakan 23505 (`error.constraint`) ke `emailTaken` / `usernameTaken`.
 - Tabel milik pengguna lain mengacu `users(id)` lewat `UserOwnedEntity` dengan `ON DELETE CASCADE` (aturan baku S2+: §3.1; peta lengkap: §7.6).
 - Respons: `ResponseUserDto` (`src/modules/users/dto/response-user.dto.ts`) = `UserDto` kontrak: `id, email, username, name, timezone, periodStartDay, createdAt`. Pakai `plainToInstance(..., { excludeExtraneousValues: true })`.
-- Belum ada `notification_settings` (Sprint 4, migrasi tersendiri).
+- Pengaturan notifikasi (S4): tipe `NotificationSettings` + `DEFAULT_NOTIFICATION_SETTINGS` di `src/modules/notifications/interfaces/notification-settings.interface.ts`. Default kolom di entitas ditulis dalam bentuk teks `jsonb` kanonik Postgres (`pgJsonbText`) agar `pnpm mg` tidak menghasilkan `SET DEFAULT` palsu; isinya sama dengan literal migrasi.
+- `trackingStartOn` = batas bawah semua pembaca dan pembuat snapshot (kontrak S4 §7). `null` = tidak ada snapshot yang dibaca maupun dibuat. Diisi `PUT /budgets/current` (S4-BE-3).
 
 ### 7.2 `refresh_tokens` (D-12, S1-BE-4)
 Migrasi `src/database/migrations/1797835471277-CreateRefreshTokens.ts`. Entitas `RefreshToken` (`src/modules/auth/entities/refresh-token.entity.ts`) `extends UserOwnedEntity`. Alur: §5.4.
@@ -424,6 +435,7 @@ Migrasi `src/database/migrations/1797835323549-CreateAccounts.ts`. Entitas `Acco
 - `createTransaction(ds, userId, overrides?)`: pengeluaran manual Rp 10.000 pada akun dan kategori baru. Relasi yang dibutuhkan bentuk transaksinya dibuat otomatis (akun selalu; kategori untuk pengeluaran manual; akun tujuan untuk transfer). Nilai eksplisit, termasuk `null`, tidak pernah ditimpa, sehingga uji constraint bisa membangun baris yang sengaja tidak valid dan menunggu DB menolaknya. `deletedAt` bisa diisi untuk membuat tombstone.
 - Perencanaan: `test/utils/planning-factories.ts` (`createBudget`, `createGoal`, S2-BE-3).
 - Sprint 3: `test/utils/sprint3-factories.ts`. `createRecurringRule(ds, { userId, … })`: pengeluaran harian aktif Rp 50.000 mulai 2027-01-01; akun dibuat bila `accountId` tidak diisi, kategori dibuat untuk pengeluaran bila `categoryId` tidak diisi; nilai eksplisit (termasuk `null`) tidak ditimpa. `createDailySnapshot(ds, { userId, … })`: snapshot hijau 2027-01-01 periode 31 hari.
+- Sprint 4: `test/utils/sprint4-factories.ts`. `createAdviceLog(ds, { userId, … })`: saran R02 Rp 50.000 tanpa umpan balik pada 2027-01-01. `createPushSubscription(ds, { userId, … })`: langganan FCM dengan endpoint acak (unik global). `createNotificationLog(ds, { userId, … })`: `limit80` dengan `refKey`/`sentOn` 2027-01-01. Nilai eksplisit (termasuk `null`) tidak ditimpa.
 
 ### 7.6 Peta kepemilikan data dan cascade hapus akun (D-15, D-20)
 Seluruh FK `userId → users(id)` di bawah ini `ON DELETE CASCADE` (diverifikasi oleh `test/account-deletion.e2e-spec.ts`). Tambahkan baris di sini dan di tes itu untuk setiap tabel milik pengguna baru (aturan §3.1).
@@ -441,11 +453,17 @@ Seluruh FK `userId → users(id)` di bawah ini `ON DELETE CASCADE` (diverifikasi
 | `goals` | 2 | `userId` | `ON DELETE CASCADE` | ya |
 | `daily_snapshots` | 3 | `userId` | `ON DELETE CASCADE` | ya |
 | `recurring_rules` | 3 | `userId` (`accountId` → `accounts`, `categoryId` → `categories` = `NO ACTION`, D-41) | `ON DELETE CASCADE` | ya |
-| `notification_settings`, push subscription (rencana S4) | 4 | `userId` | **wajib** `ON DELETE CASCADE` | wajib ya |
+| `advice_log` | 4 | `userId` | `ON DELETE CASCADE` | ya |
+| `push_subscriptions` | 4 | `userId` | `ON DELETE CASCADE` | ya (perangkat berhenti menerima push akun itu) |
+| `notification_log` | 4 | `userId` | `ON DELETE CASCADE` | ya |
+
+`users.notificationSettings` dan `users.trackingStartOn` adalah kolom `users` (hilang bersama barisnya). Penghapusan akun tidak memicu notifikasi.
 
 **Sprint 3.** `daily_snapshots` dan `recurring_rules` terdaftar di `OWNED_TABLES` (`test/account-deletion.e2e-spec.ts`, tes katalog FK cascade). Sejak S3-BE-8 setiap pengguna di tes itu juga disemai dua snapshot, dua aturan berulang (pengeluaran aktif yang merujuk akun dan kategori pengguna, pemasukan dijeda) dan satu transaksi `source = 'recurring'` (`SEEDED`: `transactions` 6, `daily_snapshots` 2, `recurring_rules` 2); `DELETE /me` menghapus semuanya dalam satu `DELETE FROM users` walau FK aturan ke akun/kategori `NO ACTION`, dan baris pengguna lain tidak berubah. Cascade di tingkat skema juga dibuktikan `test/sprint3-schema.e2e-spec.ts`.
 
-**Bukti cascade tabel transaksi (B5, D-30).** FK `transactions → accounts/categories` sengaja `NO ACTION`: akun/kategori yang masih dirujuk tidak bisa dihapus (23503, dasar 409 `accountHasTransactions`), tetapi `DELETE FROM users` meng-cascade ke akun, kategori, transaksi, dan receipt sekaligus tanpa gagal. `test/account-deletion.e2e-spec.ts` menyemai setiap pengguna dengan dua akun, pengeluaran, pemasukan, transfer, penyesuaian, tombstone, dan tiga receipt; menegaskan hapus akun langsung gagal 23503, lalu `DELETE /me` menghasilkan 0 baris di semua tabel (termasuk `transactions` dan `sync_receipts`) dan baris pengguna lain tidak berubah. Tabel perencanaan (`budgets`, `budget_fixed_items`, `category_allocations`, `goals`) ikut dibuktikan di tes yang sama (S2-BE-10; cek cascade yang semula di `test/planning-schema.e2e-spec.ts` dipindahkan ke sini): setiap pengguna disemai satu anggaran dengan satu tagihan tetap (kategori `fixed`) dan satu jatah (kategori `flexible`) serta dua target (utama dan batas belanja yang diarsip), semuanya merujuk kategori bawaan dengan FK `NO ACTION`. Tes memeriksa hitungan **per tabel** (`OWNED_TABLES`: 12 tabel sejak S3) sebelum dan sesudah `DELETE /me`, termasuk pengguna lain yang utuh, serta satu tes katalog: setiap tabel `public` (selain `migrations`) harus terdaftar di `OWNED_TABLES`, dan tiap tabel selain `users` harus punya tepat satu FK `userId → users` berstatus `ON DELETE CASCADE` (`pg_constraint.confdeltype = c`). Tabel baru yang lupa didaftarkan atau ber-FK non-cascade membuat tes gagal
+**Sprint 4.** `advice_log`, `push_subscriptions`, `notification_log` terdaftar di `OWNED_TABLES` dengan semaian 0 (S4-BE-1); semaian dan `DELETE /me` dengan baris di ketiganya menyusul di integrasi S4-BE-8. Cascade di tingkat skema dibuktikan `test/sprint4-schema.e2e-spec.ts`.
+
+**Bukti cascade tabel transaksi (B5, D-30).** FK `transactions → accounts/categories` sengaja `NO ACTION`: akun/kategori yang masih dirujuk tidak bisa dihapus (23503, dasar 409 `accountHasTransactions`), tetapi `DELETE FROM users` meng-cascade ke akun, kategori, transaksi, dan receipt sekaligus tanpa gagal. `test/account-deletion.e2e-spec.ts` menyemai setiap pengguna dengan dua akun, pengeluaran, pemasukan, transfer, penyesuaian, tombstone, dan tiga receipt; menegaskan hapus akun langsung gagal 23503, lalu `DELETE /me` menghasilkan 0 baris di semua tabel (termasuk `transactions` dan `sync_receipts`) dan baris pengguna lain tidak berubah. Tabel perencanaan (`budgets`, `budget_fixed_items`, `category_allocations`, `goals`) ikut dibuktikan di tes yang sama (S2-BE-10; cek cascade yang semula di `test/planning-schema.e2e-spec.ts` dipindahkan ke sini): setiap pengguna disemai satu anggaran dengan satu tagihan tetap (kategori `fixed`) dan satu jatah (kategori `flexible`) serta dua target (utama dan batas belanja yang diarsip), semuanya merujuk kategori bawaan dengan FK `NO ACTION`. Tes memeriksa hitungan **per tabel** (`OWNED_TABLES`: 15 tabel sejak S4) sebelum dan sesudah `DELETE /me`, termasuk pengguna lain yang utuh, serta satu tes katalog: setiap tabel `public` (selain `migrations`) harus terdaftar di `OWNED_TABLES`, dan tiap tabel selain `users` harus punya tepat satu FK `userId → users` berstatus `ON DELETE CASCADE` (`pg_constraint.confdeltype = c`). Tabel baru yang lupa didaftarkan atau ber-FK non-cascade membuat tes gagal
 
 Tabel tanpa `userId` yang berisi data pengguna tidak boleh ada; tabel referensi global (tanpa data pribadi) dikecualikan.
 
@@ -485,6 +503,7 @@ Indeks:
 - `UQ_transactions_userId_syncSeq` (unik) untuk kursor pull.
 - `IDX_transactions_userId_occurredOn`, `IDX_transactions_userId_categoryId_occurredOn` (PRD §10, dengan `occurredOn`, D-28).
 - `IDX_transactions_accountId`, `IDX_transactions_toAccountId` (pemeriksaan FK dan saldo).
+- `IDX_transactions_userId_updatedAt` (S4): kandidat pemicu notifikasi 80%/100% dan saran transaksi besar = pengguna dengan transaksi berubah ≤ 10 menit (kontrak S4 §3, §4.1). `updatedAt` ikut berubah pada create/update/soft delete (writer).
 
 Sequence `transactions_sync_seq` (`bigint`) dibuat manual di migrasi sebelum tabel dan `OWNED BY "transactions"."syncSeq"` (ikut terhapus bersama kolom). Karena sequence tidak transaksional, `syncSeq` boleh berlubang; yang dijamin hanyalah urutan naik dan keunikan.
 
@@ -566,6 +585,49 @@ Entitas `RecurringRule` (`src/modules/recurring/entities/recurring-rule.entity.t
 
 ### 7.14 Migrasi `CreateSprint3`
 Di-generate `pnpm mg`, lalu dirapikan. Tambahan manual: indeks parsial §7.13 dan perubahan CHECK `transactions` (TypeORM tidak mendeteksi perubahan ekspresi CHECK bernama sama). Aman untuk data lama: CHECK `source` hanya melebar, dan CHECK kategori baru setara dengan yang lama untuk `manual`/`adjustment`. `down` dimulai dari mengembalikan CHECK `transactions`, sehingga bila sudah ada transaksi `recurring`, `down` gagal 23514 dan seluruhnya dibatalkan (migrasi tidak menghapus data keuangan; transaksi itu dihapus/diubah manual dulu). Diuji naik → turun → naik pada DB berisi transaksi manual/penyesuaian/transfer/pemasukan (isi baris identik).
+
+### 7.15 `advice_log` (F09, K-S4-4, K-S4-8, S4-BE-1)
+Migrasi `src/database/migrations/1797919598669-CreateSprint4.ts` (satu migrasi untuk seluruh skema S4, §7.15–§7.18). Entitas `AdviceLog` (`src/modules/advice/entities/advice-log.entity.ts`) `extends UserOwnedEntity`; enum `AdviceRuleCode`, `AdviceFeedback` (`src/modules/advice/enums/`). Dihapus permanen oleh pembersihan harian (`shownOn` > 180 hari, A-S4-6).
+
+| Kolom | Tipe | Aturan |
+| --- | --- | --- |
+| `ruleCode` | varchar(3) | CHECK `CHK_advice_log_rule_code`: `R01`..`R05` |
+| `message` | varchar(300) | Bahasa Indonesia, berisi angka rupiah (`ADVICE_MESSAGE_MAX_LENGTH`) |
+| `amount` | bigint null | `bigintTransformer`; CHECK `CHK_advice_log_amount` (`null` atau ≥ 0) |
+| `shownOn` | date | tanggal lokal pengguna |
+| `feedback` | varchar(12) null | CHECK `CHK_advice_log_feedback`: `helpful`/`not_helpful` |
+| `feedbackAt` | timestamptz null | waktu umpan balik terakhir |
+
+- Unik `UQ_advice_log_userId_ruleCode_shownOn` (`ADVICE_LOG_USER_RULE_DAY_UNIQUE`): target `ON CONFLICT ("userId", "ruleCode", "shownOn") DO NOTHING` evaluasi worker (idempoten).
+- Indeks `IDX_advice_log_userId_shownOn`: saran hari ini, batas 2/hari, jeda 3 hari per aturan.
+
+### 7.16 `push_subscriptions` (F10-2, A-S4-1, A-S4-2, S4-BE-1)
+Entitas `PushSubscription` (`src/modules/notifications/entities/push-subscription.entity.ts`) `extends UserOwnedEntity`. Dihapus permanen (pencabutan, 404/410 layanan push, batas 10 per pengguna).
+
+| Kolom | Tipe | Aturan |
+| --- | --- | --- |
+| `endpoint` | varchar(2048) | unik GLOBAL `UQ_push_subscriptions_endpoint` (`PUSH_SUBSCRIPTIONS_ENDPOINT_UNIQUE`) |
+| `p256dh` | varchar(255) | kunci publik ECDH klien (base64url) |
+| `auth` | varchar(64) | rahasia autentikasi klien (base64url) |
+| `userAgent` | varchar(255) null | tampilan/debug saja |
+
+- Indeks `(userId)` dari `UserOwnedEntity`. Endpoint unik lintas pengguna: pendaftaran ulang memakai `ON CONFLICT ("endpoint") DO UPDATE SET "userId" = …` sehingga langganan berpindah ke pengguna terakhir (satu peramban = satu akun aktif).
+- **SSRF (kontrak S4 §2, T4).** Server mengirim HTTP ke `endpoint` dari klien, jadi DB tidak cukup: aplikasi (S4-BE-2) hanya menerima `https`, port 443, tanpa kredensial URL, host berakhiran daftar layanan push di kode (`fcm.googleapis.com`, `.push.services.mozilla.com`, `.notify.windows.com`, `web.push.apple.com`, `.push.apple.com`). Rincian dan uji di §8 modul notifikasi (S4-BE-2).
+
+### 7.17 `notification_log` (F10-2, K-S4-3, K-S4-8, S4-BE-1)
+Entitas `NotificationLog` (`src/modules/notifications/entities/notification-log.entity.ts`) `extends UserOwnedEntity`; enum `NotificationKind` (`src/modules/notifications/enums/`). Dihapus permanen oleh pembersihan harian (`sentOn` > 60 hari, A-S4-6).
+
+| Kolom | Tipe | Aturan |
+| --- | --- | --- |
+| `kind` | varchar(16) | CHECK `CHK_notification_log_kind`: `limit80`/`limit100`/`dailySummary`/`billReminder` (notifikasi uji tidak dicatat) |
+| `refKey` | varchar(100) | tanggal lokal `YYYY-MM-DD`, atau `ruleId:dueOn` untuk `billReminder` |
+| `sentOn` | date | tanggal lokal saat diklaim |
+
+- Unik `UQ_notification_log_userId_kind_refKey` (`NOTIFICATION_LOG_USER_KIND_REF_UNIQUE`): baris diklaim dengan `ON CONFLICT … DO NOTHING` SEBELUM dikirim (at-most-once, K-S4-8, D-59).
+- Indeks `IDX_notification_log_sentOn` untuk pembersihan.
+
+### 7.18 Migrasi `CreateSprint4`
+Di-generate `pnpm mg`, lalu dirapikan; isinya hanya objek S4 (tanpa DROP tabel/kolom lain). Urutan `up`: tiga tabel + indeks/unik/CHECK, `users.notificationSettings` (jsonb NOT NULL DEFAULT literal kontrak; pengguna lama ikut terisi), `users.trackingStartOn`, **pengisian data manual** `trackingStartOn = min(periodStart)` anggaran pengguna yang `income IS NOT NULL` (pengguna tanpa anggaran ber-income tetap `null`), indeks `IDX_transactions_userId_updatedAt`, FK `userId` CASCADE. Migrasi tidak menghapus baris apa pun; snapshot lama sebelum `trackingStartOn` (D-47) tetap di tabel dan diabaikan pembaca (D-56). `down` membalik semuanya (FK, indeks, dua kolom `users`, tiga tabel) tanpa menyentuh data S1–S3. Diuji naik → turun → naik pada DB berisi data S3 (pengguna dengan anggaran ber-income/tanpa income/tanpa anggaran, snapshot, transaksi termasuk tombstone, juga dengan baris di tabel S4 saat `down`): isi `transactions`, `daily_snapshots`, `budgets`, `accounts`, `categories`, `users` (kolom S1–S3) identik, `trackingStartOn` benar. `pnpm mg` setelahnya: "No changes".
 
 ## 8. Modul fitur
 Semua modul fitur G2 terdaftar di `AppModule` (§5.8); e2e masing-masing memakai `createTestApp({ imports: [XModule] })` (`UsersModule` sudah membawa `AuthModule` dan `CategoriesModule`). Semua rute memakai `@UseGuards(JwtAuthGuard)` dan `@CurrentUser('id')`; `userId` tidak pernah diambil dari body.
