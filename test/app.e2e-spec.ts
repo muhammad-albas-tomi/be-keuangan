@@ -1,5 +1,6 @@
 import { ConfigService } from '@nestjs/config';
 import { NestExpressApplication } from '@nestjs/platform-express';
+import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { Test } from '@nestjs/testing';
 import { AppModule } from 'src/app.module';
 import { configureApp } from 'src/bootstrap/configure-app';
@@ -43,26 +44,40 @@ interface MeBody {
 const ANY_STRING: unknown = expect.any(String);
 const SOME_ID = '00000000-0000-4000-8000-000000000000';
 
-/** Seluruh rute G2 (§2.3 breakdown). Yang butuh Bearer harus 401, bukan 404. */
-const PROTECTED_ROUTES: [
-  method: 'get' | 'post' | 'put' | 'patch' | 'delete',
-  path: string,
-][] = [
+const METHODS = ['get', 'post', 'put', 'patch', 'delete'] as const;
+type Method = (typeof METHODS)[number];
+
+/**
+ * Seluruh rute terlindungi Sprint 1 + 2 (kontrak §2.3 S1, §3.3 S2). Parameter rute ditulis
+ * `{nama}` (gaya OpenAPI) dan diganti `SOME_ID` saat dipanggil. Yang butuh Bearer harus 401, bukan 404.
+ * Rute baru yang lupa didaftarkan di sini membuat tes dokumen OpenAPI di bawah gagal.
+ */
+const PROTECTED_ROUTES: [method: Method, path: string][] = [
   ['get', '/api/v1/me'],
   ['patch', '/api/v1/me'],
   ['delete', '/api/v1/me'],
   ['get', '/api/v1/accounts'],
   ['post', '/api/v1/accounts'],
-  ['get', `/api/v1/accounts/${SOME_ID}`],
-  ['patch', `/api/v1/accounts/${SOME_ID}`],
-  ['delete', `/api/v1/accounts/${SOME_ID}`],
+  ['get', '/api/v1/accounts/{id}'],
+  ['patch', '/api/v1/accounts/{id}'],
+  ['delete', '/api/v1/accounts/{id}'],
   ['get', '/api/v1/categories'],
   ['post', '/api/v1/categories'],
-  ['get', `/api/v1/categories/${SOME_ID}`],
-  ['patch', `/api/v1/categories/${SOME_ID}`],
+  ['get', '/api/v1/categories/{id}'],
+  ['patch', '/api/v1/categories/{id}'],
   ['get', '/api/v1/budgets/current'],
   ['put', '/api/v1/budgets/current'],
+  ['put', '/api/v1/budgets/current/allocations/{categoryId}'],
+  ['post', '/api/v1/budgets/current/allocations/move'],
+  ['get', '/api/v1/goals'],
+  ['post', '/api/v1/goals'],
+  ['patch', '/api/v1/goals/{id}'],
+  ['delete', '/api/v1/goals/{id}'],
+  ['get', '/api/v1/sync/transactions'],
+  ['post', '/api/v1/sync/transactions'],
 ];
+
+const withSomeId = (path: string): string => path.replace(/\{\w+\}/g, SOME_ID);
 
 describe('AppModule (smoke e2e)', () => {
   let app: NestExpressApplication;
@@ -88,7 +103,7 @@ describe('AppModule (smoke e2e)', () => {
   it.each(PROTECTED_ROUTES)(
     '%s %s aktif dan dilindungi (401, bukan 404)',
     async (method, path) => {
-      const res = await request(http)[method](path);
+      const res = await request(http)[method](withSomeId(path));
 
       expect(res.status).toBe(401);
       expect((res.body as ErrorBody).errors).toEqual([
@@ -96,6 +111,34 @@ describe('AppModule (smoke e2e)', () => {
       ]);
     },
   );
+
+  it('dokumen OpenAPI (Scalar /api/iqro) memuat tepat rute terlindungi di atas, semuanya bertanda Bearer', () => {
+    const document = SwaggerModule.createDocument(
+      app,
+      new DocumentBuilder().addBearerAuth().build(),
+    );
+
+    const bearerOperations: string[] = [];
+    const openOperations: string[] = [];
+    for (const [path, item] of Object.entries(document.paths)) {
+      for (const method of METHODS) {
+        const operation = item[method];
+        if (!operation) continue;
+        const secured = (operation.security ?? []).some(
+          (requirement) => 'bearer' in requirement,
+        );
+        (secured ? bearerOperations : openOperations).push(`${method} ${path}`);
+      }
+    }
+
+    expect(bearerOperations.sort()).toEqual(
+      PROTECTED_ROUTES.map(([method, path]) => `${method} ${path}`).sort(),
+    );
+    // Sisanya hanya rute `/auth/*` (refresh/logout memakai cookie, bukan Bearer).
+    expect(openOperations.every((key) => key.includes(' /api/v1/auth/'))).toBe(
+      true,
+    );
+  });
 
   it.each([
     ['/api/v1/auth/register', 400],
