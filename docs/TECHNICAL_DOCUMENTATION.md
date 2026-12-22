@@ -23,9 +23,10 @@ src/
     categories/  # F06 kategori: CRUD tanpa DELETE, arsip via PATCH, seedDefaults (S1-BE-5)
     accounts/    # F04 akun/dompet: CRUD, arsip via PATCH (S1-BE-6); saldo F04-4 dan DELETE /accounts/:id (S2-BE-6, §8.2)
     transactions/ # F05: entitas + enum (S2-BE-2, §7.7); TransactionWriter dan flexibleSpent (S2-BE-4, §8.4); tanpa controller
-    sync/        # entitas SyncReceipt (S2-BE-2, §7.8); modul dan endpoint menyusul di S2-BE-5
+    sync/        # entitas SyncReceipt (S2-BE-2, §7.8); POST/GET /sync/transactions (S2-BE-5, §8.6)
+    allocations/ # F06 amplop: PUT jatah dan POST pindah di budgets/current/allocations (S2-BE-9, §8.7)
     budgets/     # entitas perencanaan (S2-BE-3, §7.9 s.d. §7.10); GET/PUT /budgets/current (S2-BE-7, §8.5)
-    goals/       # entitas Goal (S2-BE-3, §7.11); service dan endpoint menyusul di S2-BE-8
+    goals/       # entitas Goal (S2-BE-3, §7.11); CRUD target, aturan utama, BR-5, kemajuan (S2-BE-8, §8.8)
   shared/
     budget-engine/  # engine batas harian (kanonik, D-07)
 scripts/
@@ -677,6 +678,105 @@ Validasi kombinasi mencerminkan CHECK di §7.7, jadi pelanggaran selalu menjadi 
 **Antarmuka internal (dibekukan, §3.8).** `findCurrent(userId, manager?) → Budget | null` (lazy), `ensureCurrent(userId, manager) → Budget` (membuat anggaran pertama bila belum ada), `toDto(userId, budget, manager?) → BudgetDto` (parameter `manager` opsional ditambahkan di akhir), `recomputeSavingsTarget(userId, manager) → void`. Tanpa `manager`, `findCurrent` membaca dengan koneksi biasa dan hanya membuka transaksi bila harus menyalin periode.
 
 **Uji.** `test/budgets.e2e-spec.ts` memalsukan hanya `Date` (`jest.useFakeTimers({ now, doNotFake: [...] })`: 2027-03-15 12:00 WIB) dan menggeser periode lewat `UPDATE budgets` untuk skenario salin, absen, dan periode transisi.
+
+### 8.6 Sinkron `POST/GET /sync/transactions` (F05-6, NFR-REL, D-14, D-16, D-17, D-27, D-36, S2-BE-5)
+`SyncModule` (`src/modules/sync/`, mengimpor `TransactionsModule`) adalah **satu-satunya jalur tulis transaksi** (K-11, D-36). Penulisan dan validasi per operasi tetap di `TransactionWriter` (§8.4); modul ini menambah tiga hal: kunci per pengguna, idempotensi (`sync_receipts`, §7.8), dan kursor pull. Model data: §7.7, §7.8.
+
+| Rute | Perilaku |
+| --- | --- |
+| `POST /sync/transactions` | Body `{ operations: SyncOperation[] }` (1–100). `200 {data: SyncResultDto[]}`: satu hasil per operasi, **urutan = urutan permintaan**. Bukan 201. |
+| `GET /sync/transactions?cursor=&limit=` | `200 {data: TransactionDto[], meta: {nextCursor, hasMore}}`, baris diurutkan `syncSeq` ASC **termasuk tombstone** (`deletedAt` terisi). Hanya baris milik pemanggil. |
+
+**Validasi amplop (push).** `PushSyncDto` hanya memeriksa `operations`: `isArray`, `arrayMinSize` (1), `arrayMaxSize` (100) → 400 dengan `attr: operations`; properti lain di body → 400 `whitelistValidation`. Isi tiap operasi **sengaja tanpa `ValidateNested`/whitelist bersarang**: operasi yang rusak harus menjadi `rejected` miliknya sendiri (D-27), bukan 400 yang menolak seluruh batch lalu membuat antrean klien macet selamanya. Validasi per operasi dikerjakan `parseSyncOperation`/`TransactionWriter`. Elemen yang bukan objek (`null`, string, `{}`) → `rejected`.
+
+**Pemrosesan push (`SyncService.push`).** Operasi diproses **berurutan** (bukan paralel), masing-masing dalam `dataSource.transaction` sendiri; batch **tidak atomik** dan galat tak terduga (500) di tengah batch tidak membatalkan operasi sebelumnya (klien mengirim ulang, sisanya dibalas `duplicate`). Per operasi, dalam transaksi itu:
+1. `lockUserWrites(manager, userId)` (§3.4). Kunci dipegang **sebelum** cek receipt.
+2. Cek `sync_receipts(userId, clientId)`. Ada → `replay` (di bawah), writer tidak dipanggil.
+3. `TransactionWriter.apply` → status + baris + errors.
+4. Simpan receipt `{userId, clientId, transactionId, status, errors}` (hasil **awal**). Hanya bila `clientId` berupa UUID; operasi tanpa `clientId` valid tetap `rejected` tanpa receipt.
+
+Mengapa kunci sebelum cek receipt: dua push serentak yang membawa `clientId` sama (klien mencoba ulang saat balasan pertama belum sampai) tidak bisa sama-sama lolos cek; yang kedua menunggu, lalu melihat receipt → `duplicate`. Tanpa itu keduanya jalan ke writer dan yang kalah mendapat `conflict` palsu. Tidak ada `INSERT … ON CONFLICT` untuk receipt: unik `(userId, clientId)` hanya jaring pengaman, kunci yang menjamin.
+
+**Replay (K-3).** Receipt ada → hasil awal `created`/`updated`/`deleted` dibalas `duplicate`; `conflict` dan `rejected` **diulang apa adanya** (`rejected` beserta `errors` tersimpan). Baris `transaction` selalu **keadaan server terkini** milik pengguna (dibaca ulang lewat `receipt.transactionId` + `userId`, termasuk tombstone), bukan salinan saat itu; receipt tanpa baris → `null`. Konsekuensi: operasi yang pernah `rejected`/`conflict` tidak pernah diterapkan belakangan walau keadaan server sudah berubah (klien membuat operasi baru), dan update yang sudah `updated` tidak diterapkan dua kali walau versi sudah maju. `clientId` ganda dalam satu batch diperlakukan sama (yang kedua `duplicate`; `id`-nya tidak dibuat). `clientId` yang sama milik pengguna lain tidak berhubungan (receipt per pengguna), tidak membocorkan hasil.
+
+**Hasil per operasi (`ResponseSyncResultDto`).** `{clientId, id, status, transaction, errors}`. `clientId`/`id` adalah nilai dari operasi apa adanya; bila bukan string (operasi sangat rusak) → `''`. `errors` hanya terisi untuk `rejected`. Operasi atas `id` milik pengguna lain → `rejected` (`idConflict` untuk create, `notFound` untuk update/hapus) dengan `transaction: null`, tanpa mengungkap bahwa baris itu ada.
+
+**Pengguna terhapus (D-20).** Access token masih berlaku sesudah akun dihapus. Writer melempar 401 `tokenInvalid` bila operasi lolos validasi struktur. Operasi rusak yang akan menyimpan receipt ditolak FK `userId` (23503); `SyncService` tidak menangkapnya, `AllExceptionFilter` (`isMissingUserForeignKey`, §5.9) yang memetakannya ke 401 `tokenInvalid` (bukan 500). FK lain pada receipt (`transactionId`) tetap 500. Transaksi DB operasi itu dibatalkan, tanpa receipt tersangkut.
+
+**Pull (`SyncService.pull`).**
+- `syncSeq > cursor` untuk `userId`, `withDeleted`, `ORDER BY syncSeq ASC LIMIT limit`. `limit` 1–500 (default 200; di luar itu 400 pada `limit`).
+- `cursor` opsional; kosong (`?cursor=`) = dari awal. Pola `^(0|[1-9]\d{0,17})$` (keluaran server, muat di `bigint`), selain itu 400 `cursorInvalid` (`attr: cursor`; kode dari `ValidateBy` bernama `cursorInvalid`, bukan `matches`). FE membuang kursor dan menarik ulang dari awal pada kode ini.
+- `nextCursor` = `syncSeq` baris terakhir sebagai string; halaman kosong → kursor masukan, atau `'0'` bila tanpa kursor. `hasMore` = jumlah baris = `limit` (bisa menghasilkan satu halaman kosong terakhir; klien berhenti pada halaman kosong).
+- Pull **tanpa kunci**. Aman karena commit per pengguna berurutan sama dengan `syncSeq` (kunci di push): baris dengan `syncSeq` n hanya terlihat setelah semua baris `syncSeq` < n milik pengguna itu commit, jadi kursor yang sudah melewati n tidak pernah mendahului baris yang belum commit. Baris yang diubah/dihapus muncul sekali, di posisi `syncSeq` terbarunya. Celah `syncSeq` (nextval yang dibatalkan) tidak memengaruhi apa pun.
+
+**Uji (`test/sync.e2e-spec.ts`, 48 tes).** Setiap status; urutan hasil dengan operasi rusak di tengah (string, `null`, `{}`, id bukan UUID); batch dikirim ulang → semua `duplicate` tanpa pergeseran `version`/`syncSeq` dan jumlah baris/receipt tetap; update dikirim ulang setelah perubahan lain; receipt `rejected` dan `conflict` tidak diterapkan belakangan; `clientId` ganda di satu batch; `baseVersion` basi dan di depan; hapus menang (termasuk `baseVersion` cocok); edit vs hapus; hapus idempoten; batas 100/101/0 dan amplop; **dua push serentak** dengan batch sama (tiap operasi `created` tepat sekali) dan berbeda (`syncSeq` unik, pull berhalaman lengkap dan berurutan); create `id` sama serentak dari dua perangkat; **pull tidak melihat baris sebelum commit yang di depannya** (satu transaksi menahan kunci setelah mengambil `syncSeq`, push kedua antre di kunci dibuktikan lewat `pg_locks`, pull di antaranya kosong, setelah commit urutan benar); pengguna berbeda tidak saling memblokir; tombstone di pull; `cursorInvalid` dan `limit`; isolasi pengguna (pull, `id`, `clientId`, akun milik orang lain); 401 tanpa token dan token pengguna terhapus, FK `transactionId` pada receipt tetap 500. Mutasi yang dicoba untuk memastikan tes menangkap bug: menghapus `lockUserWrites` dari push (2 tes gagal) dan membalas semua receipt sebagai `duplicate` (4 tes gagal).
+
+### 8.7 Amplop `PUT /budgets/current/allocations/:categoryId` dan `POST .../move` (F06-3, F06-5, D-11, S2-BE-9)
+
+`AllocationsModule` (`src/modules/allocations/`) mengimpor `BudgetsModule` (periode berjalan dan `BudgetsService.toDto`) dan didaftarkan di `AppModule` oleh S2-BE-5. Controller-nya di `budgets/current/allocations`, terpisah dari `BudgetsController` (`budgets/current`), jadi tidak ada tabrakan rute. Query lewat `EntityManager`, tanpa `TypeOrmModule.forFeature`.
+
+| Rute | Perilaku |
+| --- | --- |
+| `PUT /budgets/current/allocations/:categoryId` | Body `{ amount: number \| null }` (`amount` wajib dikirim; int 1..MAX_SAFE, atau `null` = hapus jatah). `200 {data: BudgetDto}`. |
+| `POST /budgets/current/allocations/move` | Body `{ fromCategoryId, toCategoryId, amount }` (UUID, UUID, int 1..MAX_SAFE). `200` (bukan 201) `{data: BudgetDto}`. |
+
+### Transaksi dan penguncian
+Setiap tulis berjalan dalam satu `dataSource.transaction`: (1) `lockUserWrites(manager, userId)`, (2) `BudgetsService.findCurrent(userId, manager)` (menyalin periode lazy bila hari ini sudah melewati periode terakhir; `null` → 404 `budgetNotFound`), (3) `SELECT ... FOR UPDATE` baris anggaran (sama seperti `PUT /budgets/current`). Cek Σ ≤ F dan penulisannya tidak bisa disalip tulis jatah lain. Pindah memakai dua update (asal, tujuan) di transaksi yang sama. Respons memakai `toDto` di transaksi yang sama.
+
+### Aturan tulis jatah
+- Kategori harus milik pengguna; kategori pengguna lain atau tidak ada sama-sama `404 notFound` (`attr: categoryId`, `fromCategoryId`, atau `toCategoryId`).
+- `amount: null` menghapus baris (idempoten; boleh juga untuk kategori yang kini bukan fleksibel, sebagai pembersih sisa jatah lama, dan tanpa `income`).
+- `amount` non-null: kategori harus `kind = flexible` (`400 categoryNotFlexible`, `attr: categoryId`), `income` terisi (`400 incomeRequired`), dan Σ setelah perubahan ≤ `max(F, 0)` (`400 allocationExceedsFund`, `attr: amount`). Batas `max(F, 0)` identik dengan `overAllocated` di `toDto`: F negatif berarti jatah apa pun ditolak.
+- Cek Σ ≤ F hanya berlaku bila jatah kategori itu **naik**. Menurunkan jatah selalu diterima, supaya pengguna yang `overAllocated` (F turun sesudah jatah ditulis) bisa membereskan jatah satu per satu tanpa harus langsung lolos di bawah F (D-11: peringatan, tidak memblokir). Selisih kecil dari kalimat kontrak §3.5.
+- Kategori yang diarsip diterima (A-16).
+
+### Aturan pindah
+- `fromCategoryId = toCategoryId` → `400 allocationSameCategory` (`attr: toCategoryId`; dicek sebelum akses DB).
+- Kedua kategori milik pengguna (404 `notFound`) dan fleksibel (`400 categoryNotFlexible`, `attr` = sisi yang salah).
+- `amount ≤ jatah asal` (asal tanpa jatah dihitung 0), selain itu `400 allocationInsufficient` (`attr: amount`). Σ tidak berubah, jadi tidak dicek terhadap F dan tidak butuh `income`.
+- Jatah asal yang habis dihapus (tidak ada baris `amount = 0`; CHECK `amount >= 1`); jatah tujuan dibuat bila belum ada.
+
+### Uji
+`test/allocations.e2e-spec.ts` (jam dibekukan seperti `budgets.e2e-spec.ts`): Σ = F tepat vs +1, F negatif, income null, kategori tetap, IDOR (PUT dan move, kedua sisi), validasi body/param, `overAllocated` setelah `PUT /budgets/current` menurunkan income, salin periode lazy sebelum tulis, serta balapan dua PUT / dua pindah serentak (tepat satu lolos).
+
+### 8.8 Target `GET/POST /goals`, `PATCH/DELETE /goals/:id` (F03, D-03, D-04, D-12, D-31, S2-BE-8)
+
+`GoalsModule` (`src/modules/goals/`) didaftarkan di `AppModule` oleh S2-BE-5. Modul mengimpor `BudgetsModule` (`recomputeSavingsTarget`, `findCurrent`) dan `TransactionsModule` (`flexibleSpent`). Entitas: §7.11. `GoalsService extends UserScopedService<Goal>`; penulisan lewat `EntityManager` dalam satu transaksi.
+
+| Rute | Perilaku |
+| --- | --- |
+| `GET /goals` | `status=active\|archived\|all` (default `active`), `page`/`limit`/`isPaginate`/`orderBy` (`createdAt`, `name`; default `createdAt:DESC`). `200 {data: GoalDto[], meta}`. `search`/`withDeleted`/`onlyDeleted` → 400 `whitelistValidation`. |
+| `POST /goals` | Body `{ type, name, targetAmount, savedAmount?, deadline?, isPrimary? }`. `201 {data: GoalDto}`. |
+| `PATCH /goals/:id` | Body `{ name?, targetAmount?, savedAmount?, deadline?, isPrimary?: true, archived?: boolean }` (`type` tidak bisa diubah). `200 {data: GoalDto}`. |
+| `DELETE /goals/:id` | Hapus permanen (bukan arsip). `204`. |
+
+### Aturan
+- **Maks 3 aktif** (`archivedAt IS NULL`): POST dan buka arsip (`archived: false`) di atas batas → 409 `goalLimitReached` (`attr: goals`). Arsip tidak dihitung.
+- **Tepat satu utama** di antara yang aktif (D-12):
+  - target aktif pertama otomatis utama (walau `isPrimary: false`);
+  - `isPrimary: true` (POST atau PATCH) **menurunkan yang lama dulu, baru menaikkan yang baru**, dalam satu transaksi (kalau tidak `UQ_goals_user_primary` → 23505); `isPrimary: false` pada PATCH → 400 `isIn`;
+  - utama diarsip atau dihapus → target aktif tertua (`createdAt ASC, id ASC`) dinaikkan; tidak ada lagi → tanpa utama;
+  - arsip menurunkan `isPrimary` target itu; membuka arsip tanpa target aktif lain menjadikannya utama, selain itu non-utama (kecuali `isPrimary: true` bersamaan); `archived: true` + `isPrimary: true` → 400 `goalArchived` (`attr: isPrimary`).
+- **Serialisasi:** semua penulisan memegang `lockUserWrites(manager, userId)`, sehingga POST serentak tidak melewati batas 3 dan penggantian utama serentak tidak bertabrakan.
+- **S (D-31, K-6):** `BudgetsService.recomputeSavingsTarget(userId, manager)` dipanggil di transaksi yang sama hanya saat **definisi target utama** berubah: buat target yang menjadi utama, ganti utama, arsip/buka arsip/hapus yang mengubah utama, atau `targetAmount`/`deadline` target utama **berubah nilainya**. Mengirim ulang formulir utuh dengan nilai sama, `savedAmount` saja, atau mengubah target non-utama **tidak** menghitung ulang S.
+- **BR-5 (A-20):** untuk target tabungan, `savingsNeed` (engine) dibandingkan dengan P − T lewat `flexibleFund` (`rejected`, `maxRealistic`) dari anggaran berjalan. Dicek saat: buat, `targetAmount`/`deadline` berubah, dan buka arsip. Tidak dicek saat `savedAmount` saja yang berubah, untuk batas belanja, atau bila `income` null/anggaran belum ada. Gagal → 400 `goalUnrealistic`, `attr: targetAmount`, `detail` memuat `maxRealistic: <angka>`.
+- **Validasi lintas field (§3.6):**
+  - `deadline`: `YYYY-MM-DD` valid ≥ 2000-01-01 (`isDateString`/`matches`/`minDate`). Tabungan wajib (`isNotEmpty`, `attr: deadline`; PATCH `null` juga ditolak). Batas belanja tidak boleh punya (`deadlineNotAllowed`, kode baru, di luar §3.7).
+  - `deadline` < hari ini (zona waktu pengguna) → 400 `deadlineInPast`. Pada PATCH hanya bila nilai `deadline` berubah, jadi target yang tenggatnya sudah lewat tetap bisa diganti namanya (D-04: `monthsLeft = 1`).
+  - batas belanja: `savedAmount` ≠ 0 → 400 `savedAmountNotAllowed`.
+- `startSavedAmount` = `savedAmount` saat dibuat. `savedAmount` dikoreksi turun di bawahnya → `startSavedAmount` dijepit ke nilai baru (setoran tidak negatif).
+
+### Nilai turunan `GoalDto` (F03-2, F03-4)
+- `monthlyNeed` (tabungan): `savingsNeed(...)` hari ini dengan `savedAmount` terkini (**bukan** S terkunci); batas belanja `null`.
+- `progressPercent`: tabungan `min(100, floor(saved·100/target))`; batas belanja `floor(U periode·100/C)` (A-27, boleh > 100). Hitung dengan `bigint` (aman sampai MAX_SAFE_INTEGER). U periode = `flexibleSpent` (U_prev + s) untuk periode anggaran berjalan (`BudgetsService.findCurrent`, atau `periodFor` bila belum ada anggaran). Hanya dihitung bila ada target batas belanja di hasil.
+- `estimatedDate` (A-19, `goal-progress.ts`, hanya target tabungan aktif):
+  - laju = `(saved − startSavedAmount)` / jumlah periode **penuh** yang sudah berakhir sejak dibuat (periode tempat dibuat tidak penuh kecuali dibuat di hari pertamanya; periode berjalan belum penuh);
+  - perkiraan = akhir periode ke-`ceil(sisa / laju)` (ke-1 = periode berjalan) lewat `periodAfter`;
+  - `null` bila belum ada periode penuh, belum ada setoran, atau > 1200 periode; sudah tercapai (`saved ≥ target`) → hari ini; target diarsip → `null`.
+  - Periode dihitung dengan `periodStartDay` pengguna saat ini (riwayat perubahan hari mulai tidak dilacak).
+
+### Uji
+`test/goals.e2e-spec.ts` (66 kasus; jam `Date` dibekukan 2027-03-15 12:00 WIB, anggaran lewat rute `/budgets/current` dari `BudgetsModule` yang ikut ter-impor) dan `src/modules/goals/goal-progress.spec.ts` (kemajuan, `estimateSavingsDate`).
 
 ## 9. Selisih dokumentasi API (Scalar `/api/iqro`) vs kontrak §2 breakdown (S1-BE-9)
 Dokumen OpenAPI dihasilkan dari kode (`SwaggerModule.createDocument`) dan dibandingkan dengan kontrak §2 Sprint 1. **Semua 12 baris endpoint (15 operasi) ada dan perilakunya sesuai kontrak** (diuji e2e). Selisih di bawah hanya di **dokumentasi** Scalar, bukan perilaku runtime, kecuali dicatat lain. Kolom "Status": `diperbaiki` = sudah dibereskan di S1-BE-9; `terbuka` = file milik subtask lain/`src/common`, dilaporkan ke tech lead.
