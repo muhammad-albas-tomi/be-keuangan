@@ -36,7 +36,25 @@ describe('validateEnv', () => {
       TRUST_PROXY: false,
       THROTTLE_AUTH_LIMIT: 10,
       THROTTLE_AUTH_TTL_SECONDS: 60,
+      SCHEDULER_ENABLED: true,
     });
+  });
+
+  it.each([
+    ['false', false],
+    ['true', true],
+    ['', true],
+  ])('SCHEDULER_ENABLED=%p → %p', (raw, expected) => {
+    expect(
+      validateEnv({ JWT_ACCESS_SECRET: SECRET, SCHEDULER_ENABLED: raw })
+        .SCHEDULER_ENABLED,
+    ).toBe(expected);
+  });
+
+  it('menolak SCHEDULER_ENABLED selain true/false', () => {
+    expect(() =>
+      validateEnv({ JWT_ACCESS_SECRET: SECRET, SCHEDULER_ENABLED: '0' }),
+    ).toThrow(/SCHEDULER_ENABLED: harus `true` atau `false`/);
   });
 
   it('mengonversi string env ke tipe yang benar', () => {

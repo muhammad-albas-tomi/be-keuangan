@@ -118,6 +118,11 @@ export class EnvironmentVariables {
   @IsOptional()
   @IsInt({ message: 'harus bilangan bulat' })
   DATABASE_PORT?: number;
+
+  /** Worker terjadwal (`JobsModule`, K-S3-1a). `false` mematikan tick cron; `run(now)` tetap bisa dipanggil langsung. */
+  @Transform(toBoolean)
+  @IsBoolean({ message: 'harus `true` atau `false`' })
+  SCHEDULER_ENABLED: boolean = true;
 }
 
 /**
