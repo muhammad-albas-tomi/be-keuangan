@@ -28,6 +28,7 @@ import {
   savingsProgressPercent,
   spendingCapProgressPercent,
 } from './goal-progress';
+import { withPrimaryConflict } from './goal-errors';
 import { GoalsRepository } from './goals.repository';
 
 /** Maks target dengan `archivedAt IS NULL` per pengguna (D-12, §3.5). */
@@ -94,61 +95,64 @@ export class GoalsService extends UserScopedService<Goal> {
   }
 
   async create(userId: string, dto: CreateGoalDto): Promise<ResponseGoalDto> {
-    const goal = await this.goals.manager.transaction(async (manager) => {
-      await lockUserWrites(manager, userId);
-      const clock = await this.loadClock(manager, userId);
-      const isSavings = dto.type === GoalType.SAVINGS;
-      const savedAmount = dto.savedAmount ?? 0;
-      const deadline = dto.deadline ?? null;
+    const goal = await withPrimaryConflict(
+      this.goals.manager.transaction(async (manager) => {
+        await lockUserWrites(manager, userId);
+        const clock = await this.loadClock(manager, userId);
+        const isSavings = dto.type === GoalType.SAVINGS;
+        const savedAmount = dto.savedAmount ?? 0;
+        const deadline = dto.deadline ?? null;
 
-      const errors: BaseExceptionResponse[] = [];
-      if (isSavings) {
-        if (deadline === null) {
-          errors.push(
-            validationError('isNotEmpty', 'deadline wajib diisi', 'deadline'),
-          );
-        } else if (deadline < clock.today) {
-          errors.push(deadlineInPast());
+        const errors: BaseExceptionResponse[] = [];
+        if (isSavings) {
+          if (deadline === null) {
+            errors.push(
+              validationError('isNotEmpty', 'deadline wajib diisi', 'deadline'),
+            );
+          } else if (deadline < clock.today) {
+            errors.push(deadlineInPast());
+          }
+        } else {
+          if (deadline !== null) errors.push(deadlineNotAllowed());
+          if (savedAmount !== 0) errors.push(savedAmountNotAllowed());
         }
-      } else {
-        if (deadline !== null) errors.push(deadlineNotAllowed());
-        if (savedAmount !== 0) errors.push(savedAmountNotAllowed());
-      }
-      if (errors.length > 0) throw new BadRequestException(errors);
+        if (errors.length > 0) throw new BadRequestException(errors);
 
-      const active = await manager.countBy(Goal, { userId, ...ACTIVE });
-      if (active >= MAX_ACTIVE_GOALS) throw goalLimitReached();
+        const active = await manager.countBy(Goal, { userId, ...ACTIVE });
+        if (active >= MAX_ACTIVE_GOALS) throw goalLimitReached();
 
-      if (isSavings) {
-        await this.assertRealistic(manager, userId, clock, {
-          targetAmount: dto.targetAmount,
-          savedAmount,
-          deadline: deadline!,
-        });
-      }
+        if (isSavings) {
+          await this.assertRealistic(manager, userId, clock, {
+            targetAmount: dto.targetAmount,
+            savedAmount,
+            deadline: deadline!,
+          });
+        }
 
-      // Target aktif pertama otomatis utama; `isPrimary: true` mengambil alih dari yang lama.
-      const isPrimary = active === 0 || dto.isPrimary === true;
-      if (isPrimary) await this.demotePrimary(manager, userId);
+        // Target aktif pertama otomatis utama; `isPrimary: true` mengambil alih dari yang lama.
+        const isPrimary = active === 0 || dto.isPrimary === true;
+        if (isPrimary) await this.demotePrimary(manager, userId);
 
-      const created = await this.createForUser(
-        userId,
-        {
-          type: dto.type,
-          name: dto.name,
-          targetAmount: dto.targetAmount,
-          savedAmount,
-          startSavedAmount: savedAmount,
-          deadline,
-          isPrimary,
-          archivedAt: null,
-          createdBy: userId,
-        },
-        manager,
-      );
-      if (isPrimary) await this.budgets.recomputeSavingsTarget(userId, manager);
-      return created;
-    });
+        const created = await this.createForUser(
+          userId,
+          {
+            type: dto.type,
+            name: dto.name,
+            targetAmount: dto.targetAmount,
+            savedAmount,
+            startSavedAmount: savedAmount,
+            deadline,
+            isPrimary,
+            archivedAt: null,
+            createdBy: userId,
+          },
+          manager,
+        );
+        if (isPrimary)
+          await this.budgets.recomputeSavingsTarget(userId, manager);
+        return created;
+      }),
+    );
     return (await this.toDtos(userId, [goal]))[0];
   }
 
@@ -157,135 +161,139 @@ export class GoalsService extends UserScopedService<Goal> {
     id: string,
     dto: UpdateGoalDto,
   ): Promise<ResponseGoalDto> {
-    const goal = await this.goals.manager.transaction(async (manager) => {
-      await lockUserWrites(manager, userId);
-      const goal = await this.findOwned(manager, userId, id);
-      const clock = await this.loadClock(manager, userId);
+    const goal = await withPrimaryConflict(
+      this.goals.manager.transaction(async (manager) => {
+        await lockUserWrites(manager, userId);
+        const goal = await this.findOwned(manager, userId, id);
+        const clock = await this.loadClock(manager, userId);
 
-      const wasActive = goal.archivedAt === null;
-      const willBeActive =
-        dto.archived === undefined ? wasActive : !dto.archived;
-      const isSavings = goal.type === GoalType.SAVINGS;
-      const targetChanged =
-        dto.targetAmount !== undefined &&
-        dto.targetAmount !== goal.targetAmount;
-      const deadlineChanged =
-        dto.deadline !== undefined && dto.deadline !== goal.deadline;
+        const wasActive = goal.archivedAt === null;
+        const willBeActive =
+          dto.archived === undefined ? wasActive : !dto.archived;
+        const isSavings = goal.type === GoalType.SAVINGS;
+        const targetChanged =
+          dto.targetAmount !== undefined &&
+          dto.targetAmount !== goal.targetAmount;
+        const deadlineChanged =
+          dto.deadline !== undefined && dto.deadline !== goal.deadline;
 
-      const errors: BaseExceptionResponse[] = [];
-      if (
-        dto.savedAmount !== undefined &&
-        !isSavings &&
-        dto.savedAmount !== 0
-      ) {
-        errors.push(savedAmountNotAllowed());
-      }
-      if (dto.deadline !== undefined) {
-        if (!isSavings) {
-          if (dto.deadline !== null) errors.push(deadlineNotAllowed());
-        } else if (dto.deadline === null) {
+        const errors: BaseExceptionResponse[] = [];
+        if (
+          dto.savedAmount !== undefined &&
+          !isSavings &&
+          dto.savedAmount !== 0
+        ) {
+          errors.push(savedAmountNotAllowed());
+        }
+        if (dto.deadline !== undefined) {
+          if (!isSavings) {
+            if (dto.deadline !== null) errors.push(deadlineNotAllowed());
+          } else if (dto.deadline === null) {
+            errors.push(
+              validationError('isNotEmpty', 'deadline wajib diisi', 'deadline'),
+            );
+          } else if (deadlineChanged && dto.deadline < clock.today) {
+            errors.push(deadlineInPast());
+          }
+        }
+        if (dto.isPrimary && !willBeActive) {
           errors.push(
-            validationError('isNotEmpty', 'deadline wajib diisi', 'deadline'),
+            validationError(
+              'goalArchived',
+              'Target yang diarsipkan tidak bisa menjadi utama.',
+              'isPrimary',
+            ),
           );
-        } else if (deadlineChanged && dto.deadline < clock.today) {
-          errors.push(deadlineInPast());
         }
-      }
-      if (dto.isPrimary && !willBeActive) {
-        errors.push(
-          validationError(
-            'goalArchived',
-            'Target yang diarsipkan tidak bisa menjadi utama.',
-            'isPrimary',
-          ),
-        );
-      }
-      if (errors.length > 0) throw new BadRequestException(errors);
+        if (errors.length > 0) throw new BadRequestException(errors);
 
-      // Buka arsip: ikut hitungan 3 aktif; tanpa target aktif lain ia menjadi utama.
-      const reopened = !wasActive && willBeActive;
-      let othersActive = 0;
-      if (reopened) {
-        othersActive = await manager.countBy(Goal, { userId, ...ACTIVE });
-        if (othersActive >= MAX_ACTIVE_GOALS) throw goalLimitReached();
-      }
-
-      const next = {
-        targetAmount: dto.targetAmount ?? goal.targetAmount,
-        savedAmount: dto.savedAmount ?? goal.savedAmount,
-        deadline: dto.deadline === undefined ? goal.deadline : dto.deadline,
-      };
-      if (
-        isSavings &&
-        willBeActive &&
-        (reopened || targetChanged || deadlineChanged)
-      ) {
-        await this.assertRealistic(manager, userId, clock, {
-          ...next,
-          deadline: next.deadline!,
-        });
-      }
-
-      const changes: Partial<Goal> = {};
-      if (dto.name !== undefined) changes.name = dto.name;
-      if (dto.targetAmount !== undefined)
-        changes.targetAmount = dto.targetAmount;
-      if (dto.deadline !== undefined) changes.deadline = dto.deadline;
-      if (dto.savedAmount !== undefined) {
-        changes.savedAmount = dto.savedAmount;
-        // Koreksi turun di bawah titik awal: setoran tidak boleh negatif (A-19).
-        changes.startSavedAmount = Math.min(
-          goal.startSavedAmount,
-          dto.savedAmount,
-        );
-      }
-
-      const wasPrimary = wasActive && goal.isPrimary;
-      let isPrimary = false;
-      if (wasActive && !willBeActive) {
-        changes.archivedAt = new Date();
-        changes.isPrimary = false;
-      } else if (willBeActive) {
-        const firstActive = reopened && othersActive === 0;
-        isPrimary = wasPrimary || dto.isPrimary === true || firstActive;
-        if (reopened) changes.archivedAt = null;
-        if (isPrimary !== goal.isPrimary || reopened) {
-          if (isPrimary && !wasPrimary)
-            await this.demotePrimary(manager, userId);
-          changes.isPrimary = isPrimary;
+        // Buka arsip: ikut hitungan 3 aktif; tanpa target aktif lain ia menjadi utama.
+        const reopened = !wasActive && willBeActive;
+        let othersActive = 0;
+        if (reopened) {
+          othersActive = await manager.countBy(Goal, { userId, ...ACTIVE });
+          if (othersActive >= MAX_ACTIVE_GOALS) throw goalLimitReached();
         }
-      }
 
-      if (Object.keys(changes).length > 0) {
-        await manager.update(Goal, { id, userId }, changes);
-      }
+        const next = {
+          targetAmount: dto.targetAmount ?? goal.targetAmount,
+          savedAmount: dto.savedAmount ?? goal.savedAmount,
+          deadline: dto.deadline === undefined ? goal.deadline : dto.deadline,
+        };
+        if (
+          isSavings &&
+          willBeActive &&
+          (reopened || targetChanged || deadlineChanged)
+        ) {
+          await this.assertRealistic(manager, userId, clock, {
+            ...next,
+            deadline: next.deadline!,
+          });
+        }
 
-      // Utama diarsip: target aktif tertua naik (`isPrimary` akhir target ini false).
-      if (wasPrimary && !willBeActive)
-        await this.promoteOldest(manager, userId);
-      if (
-        wasPrimary !== isPrimary ||
-        (isPrimary && (targetChanged || deadlineChanged))
-      ) {
-        await this.budgets.recomputeSavingsTarget(userId, manager);
-      }
-      return this.findOwned(manager, userId, id);
-    });
+        const changes: Partial<Goal> = {};
+        if (dto.name !== undefined) changes.name = dto.name;
+        if (dto.targetAmount !== undefined)
+          changes.targetAmount = dto.targetAmount;
+        if (dto.deadline !== undefined) changes.deadline = dto.deadline;
+        if (dto.savedAmount !== undefined) {
+          changes.savedAmount = dto.savedAmount;
+          // Koreksi turun di bawah titik awal: setoran tidak boleh negatif (A-19).
+          changes.startSavedAmount = Math.min(
+            goal.startSavedAmount,
+            dto.savedAmount,
+          );
+        }
+
+        const wasPrimary = wasActive && goal.isPrimary;
+        let isPrimary = false;
+        if (wasActive && !willBeActive) {
+          changes.archivedAt = new Date();
+          changes.isPrimary = false;
+        } else if (willBeActive) {
+          const firstActive = reopened && othersActive === 0;
+          isPrimary = wasPrimary || dto.isPrimary === true || firstActive;
+          if (reopened) changes.archivedAt = null;
+          if (isPrimary !== goal.isPrimary || reopened) {
+            if (isPrimary && !wasPrimary)
+              await this.demotePrimary(manager, userId);
+            changes.isPrimary = isPrimary;
+          }
+        }
+
+        if (Object.keys(changes).length > 0) {
+          await manager.update(Goal, { id, userId }, changes);
+        }
+
+        // Utama diarsip: target aktif tertua naik (`isPrimary` akhir target ini false).
+        if (wasPrimary && !willBeActive)
+          await this.promoteOldest(manager, userId);
+        if (
+          wasPrimary !== isPrimary ||
+          (isPrimary && (targetChanged || deadlineChanged))
+        ) {
+          await this.budgets.recomputeSavingsTarget(userId, manager);
+        }
+        return this.findOwned(manager, userId, id);
+      }),
+    );
     return (await this.toDtos(userId, [goal]))[0];
   }
 
   /** Hapus permanen. Utama yang dihapus → target aktif tertua dinaikkan, S dihitung ulang. */
   async remove(userId: string, id: string): Promise<void> {
-    await this.goals.manager.transaction(async (manager) => {
-      await lockUserWrites(manager, userId);
-      const goal = await this.findOwned(manager, userId, id);
-      await manager.delete(Goal, { id, userId });
+    await withPrimaryConflict(
+      this.goals.manager.transaction(async (manager) => {
+        await lockUserWrites(manager, userId);
+        const goal = await this.findOwned(manager, userId, id);
+        await manager.delete(Goal, { id, userId });
 
-      if (goal.isPrimary && goal.archivedAt === null) {
-        await this.promoteOldest(manager, userId);
-        await this.budgets.recomputeSavingsTarget(userId, manager);
-      }
-    });
+        if (goal.isPrimary && goal.archivedAt === null) {
+          await this.promoteOldest(manager, userId);
+          await this.budgets.recomputeSavingsTarget(userId, manager);
+        }
+      }),
+    );
   }
 
   // ── Aturan utama dan BR-5 ────────────────────────────────────────────────────
