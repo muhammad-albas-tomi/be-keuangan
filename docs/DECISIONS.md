@@ -55,7 +55,7 @@ BR-5/F03: tolak jika `S > P − T`; pesan memuat `maxRealistis = max(0, P − T)
 - `period_start_day` 1–31, default **1**. Jika bulan tidak punya tanggal itu, periode mulai di hari terakhir bulan (aturan yang sama dengan F08 tanggal 29–31).
 - `periodEnd` = sehari sebelum awal periode berikutnya. `N` = hari dari hari ini sampai `periodEnd`, inklusif.
 - Engine hanya menerima **tanggal lokal** (`YYYY-MM-DD`). Konversi instan → tanggal lokal memakai `Intl.DateTimeFormat` dengan zona waktu pengguna, identik di Node dan peramban.
-- Ganti zona waktu di tengah periode berlaku mulai hari berikutnya. Snapshot lama tidak diubah.
+- Ganti zona waktu di tengah periode berlaku mulai hari berikutnya. Snapshot lama tidak diubah. Mekanisme: D-40 (Sprint 3).
 
 ### D-07 — Paritas server ↔ klien (BERLAKU)
 Engine adalah fungsi murni TypeScript tanpa dependensi, di `src/shared/budget-engine/` pada **kedua repo**, file identik:
@@ -215,7 +215,7 @@ D-17 yang tadinya USULAN kini **BERLAKU** dengan rincian berikut.
 - Indeks PRD §10 `(user_id, occurred_at)` dan `(user_id, category_id, occurred_at)` menjadi `(userId, occurredOn)` dan `(userId, categoryId, occurredOn)`.
 - Batas: `occurredOn` ≥ `2000-01-01` dan ≤ hari ini pengguna + 1 (toleransi jam perangkat, A-22).
 
-### D-29 — Pemasukan tanpa kategori (K-8; BERLAKU, mengubah D-09)
+### D-29 — Pemasukan tanpa kategori (K-8; BERLAKU, mengubah D-09; butir kategori expense diperluas D-41)
 Semua kategori bawaan bertipe pengeluaran (D-23), jadi pemasukan **tidak berkategori**. Constraint transaksi menjadi:
 - `amount > 0`.
 - `transfer` ⇔ `toAccountId` ada; `toAccountId ≠ accountId`; kategori null; source `manual`.
@@ -241,7 +241,7 @@ Menghitung S live dari `savedAmount` membuat setoran di tengah periode menurunka
 - `budgets` menyimpan `periodStart` dan `periodEnd`. Anggaran pertama memakai `periodFor({ today, periodStartDay })`; berikutnya `periodAfter({ previousEnd, periodStartDay })`, atau `periodFor` bila pengguna absen melewati periode itu.
 - Ganti `periodStartDay` **tidak** mengubah periode berjalan: berlaku mulai periode berikutnya, dengan periode transisi 1–31 hari (A-6). `N` dan `totalDays` berasal dari `periodProgress({ today, start, end })`.
 - `periodAfter` dan `periodProgress` ditambahkan ke engine (D-07: kanonik di BE, disalin ke FE dengan fixture dan hash).
-- "Ganti zona waktu berlaku besok" (D-06) ditunda ke Sprint 3 bersama snapshot harian.
+- "Ganti zona waktu berlaku besok" (D-06) ditunda ke Sprint 3 bersama snapshot harian (dilaksanakan D-40).
 
 ### D-33 — Onboarding otomatis sekali, bisa dilewati (K-7; BERLAKU)
 Onboarding (F02) terbuka otomatis satu kali untuk pengguna tanpa anggaran. Setiap langkah bisa dilewati; kartu "lanjutkan" di Beranda tetap tampil sampai pemasukan terisi. Progres diturunkan dari data server; penanda "selesai/ditutup" disimpan per perangkat (A-29). Onboarding tidak memblokir pencatatan transaksi.
@@ -258,7 +258,48 @@ Semua penulisan transaksi dari FE lewat outbox dan `POST /sync/transactions`, ba
 ### D-37 — Navigasi bawah lima slot (K-12; BERLAKU)
 Beranda · Riwayat · Anggaran · Target · Profil. Akun dan Kategori diakses dari Profil/Anggaran (lokasinya berubah dari Sprint 1).
 
-## H. Masih terbuka (butuh input)
+## H. Keputusan Gate Sprint 3 (BERLAKU, 2026-12-22)
+
+Pengguna menyetujui kontrak `docs/contracts/sprint3.md`, perubahan skema, dependensi `@nestjs/schedule`, env `SCHEDULER_ENABLED`, perubahan `PATCH /me {timezone}`, dan **semua rekomendasi** K-S3-1..6 (`docs/plan/sprint3.md` §3). Rujukan `K-S3-n` memetakan butir ke pertanyaan gerbang; `A-S3-n` = keputusan kecil rencana S3.
+
+### D-38 — Worker terjadwal di dalam proses API (K-S3-1a; BERLAKU)
+- `@nestjs/schedule` di proses BE (`JobsModule`), tick cron `*/5 * * * *` UTC. Tanpa infrastruktur baru, tanpa endpoint internal, tanpa proses terpisah.
+- Satu pelari antar-instance: `pg_try_advisory_lock` pada koneksi khusus, dilepas di akhir tick; tick yang tidak mendapat kunci berhenti diam-diam.
+- Env `SCHEDULER_ENABLED` (default `true`) mematikan tick. Uji memanggil `SchedulerRunner.run(now)` langsung dengan `now` disuntik.
+- Urutan tiap tick: zona waktu tertunda → transaksi berulang → snapshot harian. Semua langkah idempoten (aman telat, ganda, diulang). Pembersihan harian 03:00 UTC: `sync_receipts` > 90 hari (menutup catatan D-27) dan `refresh_tokens` kedaluwarsa > 7 hari.
+
+### D-39 — Snapshot harian tidak pernah ditulis ulang (K-S3-2a; BERLAKU, merinci D-05)
+- `daily_snapshots` ditulis sekali per pengguna per tanggal lokal dengan `ON CONFLICT ("userId", "date") DO NOTHING`, setelah 00:05 lokal hari berikutnya, dengan F, U_prev, s keadaan saat snapshot dibuat. Transaksi telat untuk tanggal lampau tidak mengubahnya (F07-5).
+- Isi: `plannedLimit = B_h`, `spent = s`, `carryOver = B_h − s`, `initialPlan = floor(F / totalDays)`, `status` (D-01, D-02, D-05), plus `daysLeft`, `totalDays`, `flexibleFund`, `spentBeforeToday`.
+- Tanggal tanpa baris anggaran atau tanpa `income` tidak punya snapshot dan tidak diisi mundur (A-S3-8). Penyusulan maks 62 tanggal per pengguna per tick.
+- Laporan (S4) yang butuh angka akhir menghitung ulang dari transaksi.
+
+### D-40 — Ganti zona waktu berlaku besok lewat `pendingTimezone` (K-S3-3a; BERLAKU, melaksanakan D-06)
+- `PATCH /me {timezone}` tidak lagi langsung berlaku: menyimpan `users.pendingTimezone` + `pendingTimezoneEffectiveOn` (besok menurut zona saat ini). Sama dengan zona efektif → pending dihapus. Field lain `PATCH /me` tidak berubah.
+- Worker menerapkan pending bila tanggal lokal di zona lama **dan** zona baru sama-sama ≥ `effectiveOn`, sehingga tanggal lokal pengguna tidak pernah mundur. Selisih zona > 24 jam boleh melewati satu label tanggal tanpa snapshot (diterima).
+- DB: CHECK `CHK_users_pending_timezone` (keduanya null atau keduanya terisi). Snapshot lama tidak diubah.
+
+### D-41 — Transaksi berulang: pengeluaran dan pemasukan (K-S3-4a; BERLAKU)
+- Aturan `recurring_rules` bertipe `expense` atau `income` saja; transfer berulang tidak didukung. `type` tidak bisa diubah (hapus lalu buat ulang); maks 50 aturan per pengguna (A-S3-5).
+- Worker membuat transaksi `source = 'recurring'` lewat `TransactionWriter.apply` (jalur dan kunci yang sama dengan sinkron). `id`/`clientId` = UUID v5 dari `ruleId:dueOn` (idempoten). `occurredOn = dueOn`, `occurredAt` = 00:00 zona pengguna pada `dueOn`, `note = rule.note ?? rule.name` (A-S3-2). Operasi yang ditolak writer → `lastError`, kemunculan dilewati.
+- `transactions`: CHECK `source` menjadi `manual|adjustment|recurring`; pengeluaran selain penyesuaian (manual maupun recurring) wajib berkategori (mengubah butir D-29 "expense manual"). Transfer tetap selalu `manual`.
+- Sinkron: create dengan `source: 'recurring'` → `rejected` `sourceNotAllowed`; update wajib membawa `source` yang sama dengan baris server (`sourceImmutable`). Pengguna tetap bisa mengubah dan menghapus transaksi hasil worker. Transaksi recurring expense kategori fleksibel menambah U seperti biasa.
+- FK `recurring_rules → accounts/categories` `NO ACTION` (pola D-30): akun yang dirujuk aturan (aktif atau dijeda) → 409 `accountHasRecurringRules`. Aturan boleh merujuk akun/kategori yang diarsip.
+- Aturan dikelola online saja (A-S3-4); offline hanya baca cache. Jadwal (harian, mingguan ISO 1 = Senin, bulanan dengan tanggal 29–31 jatuh di hari terakhir bulan pendek) dihitung fungsi murni BE, bukan engine. Perubahan hanya berlaku ke depan; lanjut dari jeda tidak membuat kemunculan yang terlewat.
+
+### D-42 — Kemunculan terlewat disusul maks 31 hari (K-S3-5a; BERLAKU)
+Kemunculan dengan `dueOn` ≥ hari ini − 31 hari yang belum dibuat (worker mati, server telat) dibuat berurutan, maks 31 per aturan per putaran; yang lebih tua dilewati tanpa dibuat.
+
+### D-43 — Pengingat jatuh tempo dalam aplikasi (K-S3-6a; BERLAKU)
+F08-3 dipenuhi di S3 lewat `GET /recurring/upcoming` (`remind` = tagihan tetap dengan `daysUntil ≤ 2`) dan kartu di Beranda. Web Push menyusul di S4 bersama F10.
+
+### D-44 — Keputusan kecil Sprint 3 (A-S3; BERLAKU)
+- **A-S3-1/A-S3-3** `GET /daily-limit`: hari ini dihitung live dari transaksi yang sudah tersinkron ke server (angka klien dengan antrean boleh berbeda sementara); tanggal lampau hanya dari snapshot, tidak dihitung ulang (404 `snapshotNotFound` bila tidak ada).
+- **A-S3-6** `daily_snapshots` memakai id uuid + unik `(userId, date)`, bukan PK gabungan PRD §10 (aturan baku `UserOwnedEntity`, D-15).
+- **A-S3-7** Peringatan jatah amplop habis (F06-4) = pemakaian kategori ≥ 100% jatah periode berjalan, tanpa ambang 80%, tidak memblokir pencatatan.
+- A-S3-2, A-S3-4, A-S3-5, A-S3-8 dirinci di D-39 dan D-41.
+
+## I. Masih terbuka (butuh input)
 
 | ID | Butuh | Dampak jika belum ada |
 | --- | --- | --- |

@@ -27,13 +27,16 @@ src/
     allocations/ # F06 amplop: PUT jatah dan POST pindah di budgets/current/allocations (S2-BE-9, §8.7)
     budgets/     # entitas perencanaan (S2-BE-3, §7.9 s.d. §7.10); GET/PUT /budgets/current (S2-BE-7, §8.5)
     goals/       # entitas Goal (S2-BE-3, §7.11); CRUD target, aturan utama, BR-5, kemajuan (S2-BE-8, §8.8)
+    daily-limit/ # entitas DailySnapshot + enum status (S3-BE-1, §7.12); GET /daily-limit dan snapshot (S3-BE-2)
+    recurring/   # entitas RecurringRule + enum frekuensi/jenis (S3-BE-1, §7.13); CRUD, jadwal, generateDue (S3-BE-3)
+    jobs/        # JobsModule: SchedulerRunner (cron, advisory lock, SCHEDULER_ENABLED) (S3-BE-1, §8.9); langkah job (S3-BE-7)
   shared/
     budget-engine/  # engine batas harian (kanonik, D-07)
 scripts/
   lzn-module.exp    # driver non-interaktif `lzn module`
 test/
   setup-e2e.ts      # default env e2e (DB uji, secret uji)
-  utils/            # app.ts (createTestApp), auth.ts (signAccessToken), factories.ts
+  utils/            # app.ts (createTestApp), auth.ts (signAccessToken), factories.ts, planning-factories.ts, sprint3-factories.ts
 docker/
   postgres/initdb/  # init script Postgres (membuat DB keuangan_test pada volume baru)
 ```
@@ -119,6 +122,7 @@ ERROR [ExceptionHandler] Error: Konfigurasi environment tidak valid (lihat .env.
 | `THROTTLE_AUTH_LIMIT` | – | `10` | int ≥ 1; request per jendela per IP (register, login, `DELETE /me`) |
 | `THROTTLE_AUTH_TTL_SECONDS` | – | `60` | int ≥ 1 |
 | `DATABASE_HOST/PORT/USERNAME/PASSWORD/NAME` | – | lihat `.env.example` | `DATABASE_PORT` int |
+| `SCHEDULER_ENABLED` | – | `true` | `true`/`false`; `false` mematikan tick cron worker (§8.9). `SchedulerRunner.run(now)` tetap bisa dipanggil langsung (uji) |
 | `NODE_ENV`, `DSN_SENTRY` | – | – | tidak divalidasi |
 
 Catatan: `src/database/database.ts` (CLI migrasi `pnpm mg`/`pnpm mr`) memakai `ConfigModule.forRoot()` **tanpa** validasi env app, jadi migrasi cukup butuh `DATABASE_*` (tidak menuntut `JWT_ACCESS_SECRET`).
@@ -356,6 +360,8 @@ Migrasi `src/database/migrations/1797834267529-CreateUsers.ts`.
 | `name` | varchar(100) | |
 | `timezone` | varchar(64) | default `'Asia/Jakarta'` (IANA, D-06) |
 | `periodStartDay` | smallint | default 1, `CHECK CHK_users_period_start_day` (1..31, D-06) |
+| `pendingTimezone` | varchar(64) null | zona IANA yang menunggu diterapkan worker (D-40, S3) |
+| `pendingTimezoneEffectiveOn` | date null | tanggal lokal mulai berlaku. `CHECK CHK_users_pending_timezone`: keduanya null atau keduanya terisi |
 
 - **Keunikan username/email** memakai unique constraint biasa (`UQ_users_username`, `UQ_users_email`), **bukan** indeks unik `lower(...)` seperti rencana awal. Setara karena CHECK memaksa nilai tersimpan lowercase; aplikasi wajib menormalisasi (`normalizeUsername`, email `trim().toLowerCase()`) sebelum menyimpan/mencari.
 - Nama constraint unik diekspor dari `user.entity.ts` (`USERS_EMAIL_UNIQUE`, `USERS_USERNAME_UNIQUE`) untuk memetakan 23505 (`error.constraint`) ke `emailTaken` / `usernameTaken`.
@@ -415,6 +421,7 @@ Migrasi `src/database/migrations/1797835323549-CreateAccounts.ts`. Entitas `Acco
 - `createCategory(ds, userId, overrides?)`: kategori fleksibel, nama unik acak, tanpa jatah.
 - `createTransaction(ds, userId, overrides?)`: pengeluaran manual Rp 10.000 pada akun dan kategori baru. Relasi yang dibutuhkan bentuk transaksinya dibuat otomatis (akun selalu; kategori untuk pengeluaran manual; akun tujuan untuk transfer). Nilai eksplisit, termasuk `null`, tidak pernah ditimpa, sehingga uji constraint bisa membangun baris yang sengaja tidak valid dan menunggu DB menolaknya. `deletedAt` bisa diisi untuk membuat tombstone.
 - Perencanaan: `test/utils/planning-factories.ts` (`createBudget`, `createGoal`, S2-BE-3).
+- Sprint 3: `test/utils/sprint3-factories.ts`. `createRecurringRule(ds, { userId, … })`: pengeluaran harian aktif Rp 50.000 mulai 2027-01-01; akun dibuat bila `accountId` tidak diisi, kategori dibuat untuk pengeluaran bila `categoryId` tidak diisi; nilai eksplisit (termasuk `null`) tidak ditimpa. `createDailySnapshot(ds, { userId, … })`: snapshot hijau 2027-01-01 periode 31 hari.
 
 ### 7.6 Peta kepemilikan data dan cascade hapus akun (D-15, D-20)
 Seluruh FK `userId → users(id)` di bawah ini `ON DELETE CASCADE` (diverifikasi oleh `test/account-deletion.e2e-spec.ts`). Tambahkan baris di sini dan di tes itu untuk setiap tabel milik pengguna baru (aturan §3.1).
@@ -430,9 +437,13 @@ Seluruh FK `userId → users(id)` di bawah ini `ON DELETE CASCADE` (diverifikasi
 | `budgets` | 2 | `userId` | `ON DELETE CASCADE` | ya |
 | `budget_fixed_items`, `category_allocations` | 2 | `userId` (+ `(budgetId, userId)` → `budgets(id, userId)` `CASCADE`; `categoryId` → `categories` `NO ACTION`) | `ON DELETE CASCADE` | ya |
 | `goals` | 2 | `userId` | `ON DELETE CASCADE` | ya |
-| `daily_snapshots`, `notification_settings`, push subscription (rencana S3–S4) | 3+ | `userId` | **wajib** `ON DELETE CASCADE` | wajib ya |
+| `daily_snapshots` | 3 | `userId` | `ON DELETE CASCADE` | ya |
+| `recurring_rules` | 3 | `userId` (`accountId` → `accounts`, `categoryId` → `categories` = `NO ACTION`, D-41) | `ON DELETE CASCADE` | ya |
+| `notification_settings`, push subscription (rencana S4) | 4 | `userId` | **wajib** `ON DELETE CASCADE` | wajib ya |
 
-**Bukti cascade tabel transaksi (B5, D-30).** FK `transactions → accounts/categories` sengaja `NO ACTION`: akun/kategori yang masih dirujuk tidak bisa dihapus (23503, dasar 409 `accountHasTransactions`), tetapi `DELETE FROM users` meng-cascade ke akun, kategori, transaksi, dan receipt sekaligus tanpa gagal. `test/account-deletion.e2e-spec.ts` menyemai setiap pengguna dengan dua akun, pengeluaran, pemasukan, transfer, penyesuaian, tombstone, dan tiga receipt; menegaskan hapus akun langsung gagal 23503, lalu `DELETE /me` menghasilkan 0 baris di semua tabel (termasuk `transactions` dan `sync_receipts`) dan baris pengguna lain tidak berubah. Tabel perencanaan (`budgets`, `budget_fixed_items`, `category_allocations`, `goals`) ikut dibuktikan di tes yang sama (S2-BE-10; cek cascade yang semula di `test/planning-schema.e2e-spec.ts` dipindahkan ke sini): setiap pengguna disemai satu anggaran dengan satu tagihan tetap (kategori `fixed`) dan satu jatah (kategori `flexible`) serta dua target (utama dan batas belanja yang diarsip), semuanya merujuk kategori bawaan dengan FK `NO ACTION`. Tes memeriksa hitungan **per tabel** (`OWNED_TABLES`: 10 tabel) sebelum dan sesudah `DELETE /me`, termasuk pengguna lain yang utuh, serta satu tes katalog: setiap tabel `public` (selain `migrations`) harus terdaftar di `OWNED_TABLES`, dan tiap tabel selain `users` harus punya tepat satu FK `userId → users` berstatus `ON DELETE CASCADE` (`pg_constraint.confdeltype = c`). Tabel baru yang lupa didaftarkan atau ber-FK non-cascade membuat tes gagal
+**Sprint 3.** `daily_snapshots` dan `recurring_rules` terdaftar di `OWNED_TABLES` (`test/account-deletion.e2e-spec.ts`, tes katalog FK cascade). Cascade baris keduanya, termasuk transaksi `source = 'recurring'` dan aturan yang merujuk akun/kategori `NO ACTION`, dibuktikan `test/sprint3-schema.e2e-spec.ts`; penyemaian lewat `DELETE /me` di `account-deletion` menyusul (S3-BE-8).
+
+**Bukti cascade tabel transaksi (B5, D-30).** FK `transactions → accounts/categories` sengaja `NO ACTION`: akun/kategori yang masih dirujuk tidak bisa dihapus (23503, dasar 409 `accountHasTransactions`), tetapi `DELETE FROM users` meng-cascade ke akun, kategori, transaksi, dan receipt sekaligus tanpa gagal. `test/account-deletion.e2e-spec.ts` menyemai setiap pengguna dengan dua akun, pengeluaran, pemasukan, transfer, penyesuaian, tombstone, dan tiga receipt; menegaskan hapus akun langsung gagal 23503, lalu `DELETE /me` menghasilkan 0 baris di semua tabel (termasuk `transactions` dan `sync_receipts`) dan baris pengguna lain tidak berubah. Tabel perencanaan (`budgets`, `budget_fixed_items`, `category_allocations`, `goals`) ikut dibuktikan di tes yang sama (S2-BE-10; cek cascade yang semula di `test/planning-schema.e2e-spec.ts` dipindahkan ke sini): setiap pengguna disemai satu anggaran dengan satu tagihan tetap (kategori `fixed`) dan satu jatah (kategori `flexible`) serta dua target (utama dan batas belanja yang diarsip), semuanya merujuk kategori bawaan dengan FK `NO ACTION`. Tes memeriksa hitungan **per tabel** (`OWNED_TABLES`: 12 tabel sejak S3) sebelum dan sesudah `DELETE /me`, termasuk pengguna lain yang utuh, serta satu tes katalog: setiap tabel `public` (selain `migrations`) harus terdaftar di `OWNED_TABLES`, dan tiap tabel selain `users` harus punya tepat satu FK `userId → users` berstatus `ON DELETE CASCADE` (`pg_constraint.confdeltype = c`). Tabel baru yang lupa didaftarkan atau ber-FK non-cascade membuat tes gagal
 
 Tabel tanpa `userId` yang berisi data pengguna tidak boleh ada; tabel referensi global (tanpa data pribadi) dikecualikan.
 
@@ -447,7 +458,7 @@ Migrasi `src/database/migrations/1797843576326-CreateTransactions.ts` (juga memb
 | `toAccountId` | uuid null | FK `FK_transactions_toAccountId` → `accounts(id)` `NO ACTION`; hanya untuk transfer |
 | `categoryId` | uuid null | FK `FK_transactions_categoryId` → `categories(id)` `NO ACTION` |
 | `type` | varchar(16) | `expense`/`income`/`transfer` (`TransactionType`), CHECK `CHK_transactions_type` |
-| `source` | varchar(16) | `manual`/`adjustment` (`TransactionSource`), CHECK `CHK_transactions_source`; `recurring` ditambah S3 (F08) |
+| `source` | varchar(16) | `manual`/`adjustment`/`recurring` (`TransactionSource`), CHECK `CHK_transactions_source`. `recurring` (S3, D-41) hanya ditulis worker transaksi berulang |
 | `amount` | bigint | `bigintTransformer` (D-13), CHECK `CHK_transactions_amount` (`> 0`) |
 | `occurredOn` | date | tanggal anggaran lokal `YYYY-MM-DD` (string di entitas; D-28) |
 | `occurredAt` | timestamptz | waktu dicatat di perangkat; hanya untuk urutan dalam hari. Offset perangkat asli tidak disimpan; respons menulis ulang instan dengan offset `users.timezone` (§8.6) |
@@ -463,7 +474,7 @@ CHECK bentuk transaksi (D-09 yang diubah D-29, D-10). Postgres melaporkan CHECK 
 | `CHK_transactions_transfer_target` | `(type = 'transfer') = (toAccountId IS NOT NULL)` |
 | `CHK_transactions_transfer_distinct` | `toAccountId IS NULL OR toAccountId <> accountId` |
 | `CHK_transactions_transfer_shape` | transfer ⇒ `categoryId IS NULL` dan `source = 'manual'` |
-| `CHK_transactions_expense_category` | expense manual ⇒ `categoryId` wajib |
+| `CHK_transactions_expense_category` | expense dengan source selain `adjustment` (manual maupun recurring) ⇒ `categoryId` wajib (S3; sebelumnya hanya manual) |
 | `CHK_transactions_income_category` | income ⇒ `categoryId IS NULL` (K-8, D-29) |
 | `CHK_transactions_adjustment_shape` | `source = 'adjustment'` ⇒ type income/expense, `categoryId` dan `toAccountId` null |
 
@@ -514,6 +525,45 @@ Unik `UQ_budgets_user_period (userId, periodStart)`, dipakai `ON CONFLICT DO NOT
 - `CHK_goals_cap_shape`: spending_cap ⇒ `deadline IS NULL`, `savedAmount = 0`, dan `startSavedAmount = 0`.
 - Indeks unik parsial `UQ_goals_user_primary ON goals (userId) WHERE "isPrimary" AND "archivedAt" IS NULL` (dibuat manual di migrasi; entitas memakai `synchronize: false`) menjamin paling banyak satu target utama aktif. Mengganti utama = turunkan yang lama lalu naikkan yang baru dalam satu transaksi (urutan itu, kalau tidak 23505).
 - Maks 3 target aktif dan "tepat satu utama bila ada target aktif" ditegakkan service BE-8, bukan DB.
+
+### 7.12 `daily_snapshots` (F07-3, F07-5, D-39, S3-BE-1)
+Migrasi `src/database/migrations/1797912088221-CreateSprint3.ts` (satu migrasi untuk seluruh skema S3, §7.13 dan perubahan `users`/`transactions`). Entitas `DailySnapshot` (`src/modules/daily-limit/entities/daily-snapshot.entity.ts`) `extends UserOwnedEntity`; enum `DailyLimitStatus` (`src/modules/daily-limit/enums/`).
+
+| Kolom | Tipe | Aturan |
+| --- | --- | --- |
+| `date` | date | tanggal lokal pengguna `YYYY-MM-DD` |
+| `daysLeft`, `totalDays` | smallint | N pada `date` (inklusif) dan hari periode |
+| `flexibleFund`, `spentBeforeToday`, `spent`, `plannedLimit`, `carryOver`, `initialPlan` | bigint + `bigintTransformer` | F, U_prev, s, B_h, B_h − s, floor(F / totalDays). Tanpa CHECK tanda (`carryOver` dan F boleh negatif) |
+| `status` | varchar(6) | CHECK `CHK_daily_snapshots_status`: `green`/`yellow`/`red` (D-02) |
+
+- Unik `UQ_daily_snapshots_userId_date (userId, date)` (`DAILY_SNAPSHOTS_USER_DATE_UNIQUE`): target `INSERT … ON CONFLICT ("userId", "date") DO NOTHING`, sehingga snapshot tidak pernah ditulis ulang (K-S3-2a). Id uuid, bukan PK gabungan PRD (A-S3-6).
+- Isi dan kapan ditulis: kontrak S3 §7 poin 3 (S3-BE-2/BE-7).
+
+### 7.13 `recurring_rules` (F08, D-41, D-42, S3-BE-1)
+Entitas `RecurringRule` (`src/modules/recurring/entities/recurring-rule.entity.ts`) `extends UserOwnedEntity`; enum `RecurringFrequency`, `RecurringRuleType` (`src/modules/recurring/enums/`). Aturan dihapus permanen; transaksi hasil worker tidak merujuk aturan.
+
+| Kolom | Tipe | Aturan |
+| --- | --- | --- |
+| `name` | varchar(50) | |
+| `type` | varchar(7) | CHECK `CHK_recurring_rules_type`: `expense`/`income` (K-S3-4a) |
+| `accountId` | uuid | FK `FK_recurring_rules_accountId` (`RECURRING_RULES_ACCOUNT_FK`) → `accounts` **`NO ACTION`**; indeks `IDX_recurring_rules_accountId` |
+| `categoryId` | uuid null | FK `FK_recurring_rules_categoryId` (`RECURRING_RULES_CATEGORY_FK`) → `categories` **`NO ACTION`** |
+| `amount` | bigint | `bigintTransformer`, CHECK `CHK_recurring_rules_amount` (≥ 1) |
+| `note` | varchar(200) null | |
+| `frequency` | varchar(7) | CHECK `CHK_recurring_rules_frequency`: `daily`/`weekly`/`monthly` |
+| `dayOfWeek` | smallint null | CHECK `CHK_recurring_rules_day_of_week` (1..7, 1 = Senin) |
+| `dayOfMonth` | smallint null | CHECK `CHK_recurring_rules_day_of_month` (1..31) |
+| `startOn`, `nextRunOn`, `lastRunOn` | date (dua terakhir null) | `nextRunOn = null` saat dijeda |
+| `pausedAt` | timestamptz null | |
+| `lastError` | varchar(64) null | kode error occurrence terakhir yang ditolak writer |
+
+- `CHK_recurring_rules_schedule`: `(frequency = 'weekly') = (dayOfWeek IS NOT NULL) AND (frequency = 'monthly') = (dayOfMonth IS NOT NULL)` (daily ⇒ keduanya null).
+- `CHK_recurring_rules_category`: `(type = 'expense') = (categoryId IS NOT NULL)` (expense wajib kategori, income tanpa kategori, D-29).
+- Indeks parsial `IDX_recurring_rules_nextRunOn_active ON (nextRunOn) WHERE pausedAt IS NULL` (`RECURRING_RULES_DUE_INDEX`) untuk pencarian jatuh tempo worker. Ditulis manual di migrasi; entitas `@Index(..., { synchronize: false })` (pola `UQ_goals_user_primary`).
+- FK `NO ACTION` (pola D-30): hapus akun/kategori yang dirujuk aturan → 23503 (`constraint` = nama FK di atas; dasar 409 `accountHasRecurringRules`, S3-BE-6). `DELETE FROM users` tetap meng-cascade semuanya.
+
+### 7.14 Migrasi `CreateSprint3`
+Di-generate `pnpm mg`, lalu dirapikan. Tambahan manual: indeks parsial §7.13 dan perubahan CHECK `transactions` (TypeORM tidak mendeteksi perubahan ekspresi CHECK bernama sama). Aman untuk data lama: CHECK `source` hanya melebar, dan CHECK kategori baru setara dengan yang lama untuk `manual`/`adjustment`. `down` dimulai dari mengembalikan CHECK `transactions`, sehingga bila sudah ada transaksi `recurring`, `down` gagal 23514 dan seluruhnya dibatalkan (migrasi tidak menghapus data keuangan; transaksi itu dihapus/diubah manual dulu). Diuji naik → turun → naik pada DB berisi transaksi manual/penyesuaian/transfer/pemasukan (isi baris identik).
 
 ## 8. Modul fitur
 Semua modul fitur G2 terdaftar di `AppModule` (§5.8); e2e masing-masing memakai `createTestApp({ imports: [XModule] })` (`UsersModule` sudah membawa `AuthModule` dan `CategoriesModule`). Semua rute memakai `@UseGuards(JwtAuthGuard)` dan `@CurrentUser('id')`; `userId` tidak pernah diambil dari body.
@@ -782,6 +832,14 @@ Setiap tulis berjalan dalam satu `dataSource.transaction`: (1) `lockUserWrites(m
 
 ### Uji
 `test/goals.e2e-spec.ts` (69 kasus; `goalUnrealistic` `meta.maxRealistic` = `BudgetDto.maxRealistic` termasuk P − T negatif → 0, error lain tanpa `meta`; jam `Date` dibekukan 2027-03-15 12:00 WIB, anggaran lewat rute `/budgets/current` dari `BudgetsModule` yang ikut ter-impor) dan `src/modules/goals/goal-progress.spec.ts` (kemajuan, `estimateSavingsDate`).
+
+### 8.9 Worker terjadwal `JobsModule` (K-S3-1a, D-38, S3-BE-1)
+Modul `src/modules/jobs/` (`JobsModule` mengimpor `ScheduleModule.forRoot()`). Didaftarkan di `AppModule` oleh S3-BE-7.
+- `SchedulerRunner.tick()`: `@Cron('*/5 * * * *', { timeZone: 'UTC' })`. Bila `SCHEDULER_ENABLED` `false` langsung selesai (tanpa koneksi DB). Selain itu memanggil `run(new Date())`; error dicatat `Logger` dan tidak dilempar dari cron.
+- `SchedulerRunner.run(now: Date): Promise<boolean>`: mengambil koneksi khusus (`dataSource.createQueryRunner()`), `SELECT pg_try_advisory_lock(hashtextextended('batas-harian:scheduler', 0))` (`SCHEDULER_LOCK_KEY`). Tidak mendapat kunci → `false` tanpa menjalankan apa pun (instance/tick lain sedang berjalan). Mendapat kunci → menjalankan langkah `SCHEDULER_STEPS` berurutan dengan `now` yang sama, lalu `pg_advisory_unlock` di `finally` pada koneksi yang sama dan koneksi dilepas → `true`. Langkah yang melempar menghentikan sisa langkah tick itu; error diteruskan ke pemanggil setelah kunci dilepas.
+- Kunci sesi (bukan `xact`) karena tick tidak membungkus langkah dalam satu transaksi DB; tiap langkah memakai transaksinya sendiri (mis. `lockUserWrites` per pengguna, §3.4). Kunci sesi lepas otomatis bila koneksi putus.
+- Titik ekstensi: provider `SCHEDULER_STEPS` (`readonly SchedulerStep[]`, `{ name, run(now) }`, `src/modules/jobs/interfaces/`); S3-BE-1 mengisinya `[]`. S3-BE-7 mengisi urutan kontrak S3 §7 (zona waktu tertunda → transaksi berulang → snapshot harian) dan pembersihan harian 03:00 UTC. Setiap langkah wajib idempoten dan memakai `now` yang disuntik, bukan jam sistem.
+- Uji: `src/modules/jobs/scheduler-runner.service.spec.ts` (flag mati → tanpa koneksi/langkah; kunci tidak didapat → tanpa langkah dan tanpa unlock; langkah gagal → kunci dan koneksi tetap dilepas; `now` disuntik ke semua langkah). Uji e2e job (S3-BE-7) memanggil `run(now)` langsung dengan `now` disuntik, tanpa cron.
 
 ## 9. Selisih dokumentasi API (Scalar `/api/iqro`) vs kontrak
 
