@@ -35,28 +35,90 @@ describe('scrubSensitiveRequestData', () => {
     expect(event.request).toEqual({ url: '/api/v1/me' });
   });
 
-  it('membuang field password dari body objek tanpa mengubah field lain', () => {
-    const event = scrubSensitiveRequestData(
+  it('membuang request.data seluruhnya: password pada body objek dan string JSON', () => {
+    const objectBody = scrubSensitiveRequestData(
       eventWith({ data: { identifier: 'budi', password: 'rahasia' } }),
     );
-
-    expect(event.request?.data).toEqual({ identifier: 'budi' });
-  });
-
-  it('membuang password dari body berupa string JSON', () => {
-    const event = scrubSensitiveRequestData(
+    const jsonBody = scrubSensitiveRequestData(
       eventWith({ data: '{"password":"rahasia","name":"Budi"}' }),
     );
 
-    expect(JSON.parse(event.request?.data as string)).toEqual({ name: 'Budi' });
+    expect(objectBody.request).not.toHaveProperty('data');
+    expect(jsonBody.request).not.toHaveProperty('data');
   });
 
-  it('body string non-JSON dibuang seluruhnya', () => {
-    const event = scrubSensitiveRequestData(
-      eventWith({ data: 'password=rahasia&name=Budi' }),
+  it('body sinkron bersarang (operations[].data.note/amount) tidak ada di event keluar', () => {
+    const operations = [
+      {
+        clientId: 'c1',
+        id: 't1',
+        baseVersion: null,
+        data: {
+          amount: 123456,
+          note: 'bayar cicilan rahasia',
+          type: 'expense',
+        },
+      },
+    ];
+    const asObject = scrubSensitiveRequestData(
+      eventWith({
+        method: 'POST',
+        url: '/api/v1/sync/transactions',
+        data: { operations },
+      }),
+    );
+    const asString = scrubSensitiveRequestData(
+      eventWith({ method: 'POST', data: JSON.stringify({ operations }) }),
     );
 
-    expect(event.request?.data).toBe('[Filtered]');
+    for (const event of [asObject, asString]) {
+      const serialized = JSON.stringify(event);
+      expect(serialized).not.toContain('bayar cicilan rahasia');
+      expect(serialized).not.toContain('123456');
+    }
+    expect(asObject.request).toEqual({
+      method: 'POST',
+      url: '/api/v1/sync/transactions',
+    });
+  });
+
+  it.each([
+    ['income', { income: 8_000_000 }],
+    ['targetAmount', { targetAmount: 12_000_000, name: 'Laptop rahasia' }],
+    ['body non-JSON', 'note=rahasia&amount=5000'],
+  ])('request.data %s dibuang', (_label, data) => {
+    const event = scrubSensitiveRequestData(eventWith({ data }));
+
+    expect(JSON.stringify(event)).not.toMatch(/rahasia|8000000|12000000|5000/);
+  });
+
+  it('membuang query_string dan query pada url, menyisakan method dan path', () => {
+    const event = scrubSensitiveRequestData(
+      eventWith({
+        method: 'GET',
+        url: 'http://localhost:3001/api/v1/sync/transactions?cursor=42&q=rahasia#x',
+        query_string: 'cursor=42&q=rahasia',
+      }),
+    );
+
+    expect(event.request).toEqual({
+      method: 'GET',
+      url: 'http://localhost:3001/api/v1/sync/transactions',
+    });
+  });
+
+  it('membuang extra (bebas isi) dan tetap melaporkan event tanpa request', () => {
+    const event: ErrorEvent = {
+      type: undefined,
+      message: 'boom',
+      extra: { body: { note: 'rahasia' } },
+    };
+
+    const scrubbed = scrubSensitiveRequestData(event);
+
+    expect(scrubbed).toBe(event);
+    expect(scrubbed).not.toHaveProperty('extra');
+    expect(scrubbed.message).toBe('boom');
   });
 
   it('event tanpa request dikembalikan apa adanya', () => {

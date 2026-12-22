@@ -1,34 +1,26 @@
 import type { ErrorEvent } from '@sentry/nestjs';
 
 const FILTERED_HEADERS = new Set(['cookie', 'set-cookie', 'authorization']);
-const FILTERED_BODY_FIELDS = ['password'] as const;
 
-function scrubBody(data: unknown): unknown {
-  if (typeof data === 'string') {
-    try {
-      const parsed: unknown = JSON.parse(data);
-      if (parsed === null || typeof parsed !== 'object') return data;
-      return JSON.stringify(scrubBody(parsed));
-    } catch {
-      // Bukan JSON (mis. form-encoded): tidak bisa disaring per field, buang seluruhnya.
-      return '[Filtered]';
-    }
-  }
-  if (data === null || typeof data !== 'object' || Array.isArray(data)) {
-    return data;
-  }
-  const copy: Record<string, unknown> = { ...data };
-  for (const field of FILTERED_BODY_FIELDS) delete copy[field];
-  return copy;
+/** URL tanpa query string dan fragment (nilai filter/cursor dari klien tidak ikut terkirim). */
+function stripQuery(url: string): string {
+  const end = url.search(/[?#]/);
+  return end === -1 ? url : url.slice(0, end);
 }
 
 /**
- * `beforeSend` Sentry/GlitchTip: event tidak boleh membawa kredensial (D-21; UU PDP).
- * Membuang header `cookie`/`authorization` (refresh token HttpOnly dan access token), `request.cookies`,
- * dan field `password` dari body request (`DELETE /me`, register, login). Dipakai bersama
- * `sendDefaultPii: false` (tanpa IP/cookie default); ini lapisan kedua bila SDK tetap melampirkannya.
+ * `beforeSend` Sentry/GlitchTip: event tidak boleh membawa data pengguna (D-21; UU PDP).
+ * Pendekatan allowlist: dari `request` hanya `method`, `url` (tanpa query string), dan header selain
+ * `cookie`/`set-cookie`/`authorization` yang dipertahankan. `request.data` (body: `password`, juga
+ * `note`, `amount`, `income`, `targetAmount`, dst. pada `POST /sync/transactions`, `PUT /budgets/current`,
+ * `POST /goals`), `query_string`, dan `cookies` selalu dibuang, tanpa memandang jenis error
+ * (error non-HttpException seperti `EntityNotFoundError`/`RangeError` tetap dilaporkan ke Sentry).
+ * `extra` dibuang karena bebas isi. Dipakai bersama `sendDefaultPii: false` (tanpa IP/cookie default);
+ * ini lapisan kedua bila SDK tetap melampirkannya.
  */
 export function scrubSensitiveRequestData(event: ErrorEvent): ErrorEvent {
+  delete event.extra;
+
   const { request } = event;
   if (!request) return event;
 
@@ -39,7 +31,9 @@ export function scrubSensitiveRequestData(event: ErrorEvent): ErrorEvent {
       ),
     );
   }
+  if (request.url) request.url = stripQuery(request.url);
   delete request.cookies;
-  if (request.data !== undefined) request.data = scrubBody(request.data);
+  delete request.data;
+  delete request.query_string;
   return event;
 }
