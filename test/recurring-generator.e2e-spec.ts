@@ -90,6 +90,23 @@ describe('Worker transaksi berulang F08-2 (e2e)', () => {
   const ruleRow = (id: string) =>
     ds.getRepository(RecurringRule).findOneByOrFail({ id });
 
+  /**
+   * Zona yang dikenal ICU Node tetapi tidak oleh tzdata PostgreSQL DB uji (tanpa beda huruf).
+   * Bila himpunannya sama, nama yang pasti tidak ada: tidak bisa masuk lewat API, tetapi cukup
+   * untuk membuktikan perilaku kueri kandidat.
+   */
+  const pgUnknownTimeZone = async (): Promise<string> => {
+    const rows = await ds.query<{ name: string }[]>(
+      'SELECT lower("name") AS "name" FROM pg_timezone_names',
+    );
+    const known = new Set(rows.map(({ name }) => name));
+    return (
+      Intl.supportedValuesOf('timeZone').find(
+        (zone) => !known.has(zone.toLowerCase()),
+      ) ?? 'Etc/Nonexistent'
+    );
+  };
+
   beforeAll(async () => {
     jest.useFakeTimers({
       doNotFake: [
@@ -146,6 +163,7 @@ describe('Worker transaksi berulang F08-2 (e2e)', () => {
       created: 0,
       skipped: 0,
       failed: 0,
+      unsupportedTimezone: 0,
     });
 
     // 31 Jan 00:00 WIB.
@@ -154,6 +172,7 @@ describe('Worker transaksi berulang F08-2 (e2e)', () => {
       created: 1,
       skipped: 0,
       failed: 0,
+      unsupportedTimezone: 0,
     });
     expect(await ruleRow(rule.id)).toMatchObject({
       nextRunOn: '2027-02-28',
@@ -189,6 +208,7 @@ describe('Worker transaksi berulang F08-2 (e2e)', () => {
       created: 0,
       skipped: 0,
       failed: 0,
+      unsupportedTimezone: 0,
     });
     expect(await ruleRow(rule.id)).toMatchObject({
       nextRunOn: '2027-02-28',
@@ -266,6 +286,7 @@ describe('Worker transaksi berulang F08-2 (e2e)', () => {
       created: 31,
       skipped: 9,
       failed: 0,
+      unsupportedTimezone: 0,
     });
     const dates = (await transactionsOf(owner.user.id)).map(
       ({ occurredOn }) => occurredOn,
@@ -284,6 +305,7 @@ describe('Worker transaksi berulang F08-2 (e2e)', () => {
       created: 1,
       skipped: 0,
       failed: 0,
+      unsupportedTimezone: 0,
     });
     expect((await ruleRow(rule.id)).nextRunOn).toBe('2027-03-16');
     expect((await run('2027-03-15T05:10:00Z')).rules).toBe(0);
@@ -323,6 +345,7 @@ describe('Worker transaksi berulang F08-2 (e2e)', () => {
       created: 0,
       skipped: 2,
       failed: 0,
+      unsupportedTimezone: 0,
     });
     expect(await ruleRow(rule.id)).toMatchObject({
       nextRunOn: '2027-03-16',
@@ -336,6 +359,7 @@ describe('Worker transaksi berulang F08-2 (e2e)', () => {
       created: 1,
       skipped: 0,
       failed: 0,
+      unsupportedTimezone: 0,
     });
     expect(await ruleRow(rule.id)).toMatchObject({
       nextRunOn: '2027-03-17',
@@ -375,6 +399,7 @@ describe('Worker transaksi berulang F08-2 (e2e)', () => {
       created: 4,
       skipped: 0,
       failed: 1,
+      unsupportedTimezone: 0,
     });
     expect(await transactionsOf(ok1.user.id)).toHaveLength(2);
     expect(await transactionsOf(ok2.user.id)).toHaveLength(2);
@@ -395,6 +420,7 @@ describe('Worker transaksi berulang F08-2 (e2e)', () => {
       created: 2,
       skipped: 0,
       failed: 0,
+      unsupportedTimezone: 0,
     });
   });
 
@@ -410,6 +436,7 @@ describe('Worker transaksi berulang F08-2 (e2e)', () => {
       created: 1,
       skipped: 0,
       failed: 0,
+      unsupportedTimezone: 0,
     });
     expect(await transactionsOf(jakarta.user.id)).toEqual([
       expect.objectContaining({
@@ -453,6 +480,75 @@ describe('Worker transaksi berulang F08-2 (e2e)', () => {
     ).toEqual({ spentBeforeToday: 0, spentToday: 50_000 });
   });
 
+  it('zona tidak dikenal PostgreSQL: kueri tidak gagal, pengguna itu dilewati tanpa mengubah aturannya, dicatat, dan dihitung', async () => {
+    const unknown = await newOwner();
+    const normal = await newOwner();
+    const zone = await pgUnknownTimeZone();
+    await ds.query('UPDATE "users" SET "timezone" = $1 WHERE "id" = $2', [
+      zone,
+      unknown.user.id,
+    ]);
+    const stuck = await ruleFor(unknown, { nextRunOn: '2027-03-14' });
+    const due = await ruleFor(normal, { nextRunOn: '2027-03-15' });
+    const warned = jest
+      .spyOn(Logger.prototype, 'warn')
+      .mockImplementation(() => undefined);
+    const warnedAbout = (userId: string) =>
+      warned.mock.calls.filter(([message]) => String(message).includes(userId))
+        .length;
+
+    expect(await run('2027-03-15T05:00:00Z')).toEqual({
+      rules: 1,
+      created: 1,
+      skipped: 0,
+      failed: 0,
+      unsupportedTimezone: 1,
+    });
+    expect(await transactionsOf(normal.user.id)).toHaveLength(1);
+    expect(await ruleRow(due.id)).toMatchObject({
+      nextRunOn: '2027-03-16',
+      lastRunOn: '2027-03-15',
+    });
+    expect(await transactionsOf(unknown.user.id)).toEqual([]);
+    expect(await ruleRow(stuck.id)).toMatchObject({
+      nextRunOn: '2027-03-14',
+      lastRunOn: null,
+      lastError: null,
+    });
+    expect(warnedAbout(unknown.user.id)).toBe(1);
+    expect(warnedAbout(normal.user.id)).toBe(0);
+
+    // Jalan ulang idempoten; pengguna itu dicatat dan dihitung lagi sekali per pemanggilan.
+    expect(await run('2027-03-15T05:05:00Z')).toEqual({
+      rules: 0,
+      created: 0,
+      skipped: 0,
+      failed: 0,
+      unsupportedTimezone: 1,
+    });
+    expect(await transactionsOf(normal.user.id)).toHaveLength(1);
+    expect(await transactionsOf(unknown.user.id)).toEqual([]);
+    expect(await ruleRow(stuck.id)).toMatchObject({
+      nextRunOn: '2027-03-14',
+      lastRunOn: null,
+    });
+    expect(warnedAbout(unknown.user.id)).toBe(2);
+
+    // Zona valid lagi → aturan yang tersimpan diproses (menyusul 14 dan 15 Maret).
+    await ds.query('UPDATE "users" SET "timezone" = $1 WHERE "id" = $2', [
+      'Asia/Jakarta',
+      unknown.user.id,
+    ]);
+    expect(await run('2027-03-15T05:10:00Z')).toEqual({
+      rules: 1,
+      created: 2,
+      skipped: 0,
+      failed: 0,
+      unsupportedTimezone: 0,
+    });
+    expect(warnedAbout(unknown.user.id)).toBe(2);
+  });
+
   it('lebih dari satu halaman aturan (kursor id) diproses semuanya', async () => {
     const owner = await newOwner();
     for (let i = 0; i < 105; i++) {
@@ -463,6 +559,7 @@ describe('Worker transaksi berulang F08-2 (e2e)', () => {
       created: 105,
       skipped: 0,
       failed: 0,
+      unsupportedTimezone: 0,
     });
   });
 });

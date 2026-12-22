@@ -11,4 +11,9 @@ export interface GenerateDueResult {
   skipped: number;
   /** Aturan yang gagal diproses (transaksinya di-rollback, aturan lain tetap jalan). */
   failed: number;
+  /**
+   * Pengguna ber-aturan aktif yang dilewati karena `users.timezone` tidak dikenal PostgreSQL
+   * (`pg_timezone_names`); aturannya tidak diubah dan diproses begitu zonanya valid.
+   */
+  unsupportedTimezone: number;
 }

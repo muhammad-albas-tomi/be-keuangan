@@ -328,6 +328,9 @@ Keputusan pelaksanaan fase 2–3 Sprint 3 di bawah diambil saat implementasi dan
 - `GET /recurring/upcoming?days=N`: jendela hari ini … hari ini + N − 1.
 - `PATCH /recurring/:id` menerima `type` yang sama dengan aturan tanpa efek; berbeda → `recurringTypeImmutable`. Field nullable `POST /recurring` boleh tidak dikirim (= `null`).
 
+### D-51 — Zona yang tidak dikenal PostgreSQL dilewati worker transaksi berulang (BERLAKU, merinci D-45)
+- Kueri kandidat `generateDue` hanya mengevaluasi `AT TIME ZONE` untuk pengguna yang `users.timezone`-nya ada di `pg_timezone_names` (tanpa beda huruf); pengguna lain dilewati, dicatat `warn` dengan `userId` sekali per putaran bila punya aturan aktif, dan dihitung di `GenerateDueResult.unsupportedTimezone`. Aturannya tidak diubah dan diproses (dengan penyusulan biasa) begitu zonanya valid. Validasi API (`@IsTimeZone()`, ICU Node) tidak diubah.
+
 ## I. Masih terbuka (butuh input)
 
 | ID | Butuh | Dampak jika belum ada |

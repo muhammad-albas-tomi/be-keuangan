@@ -65,6 +65,13 @@ const RULE_BATCH_SIZE = 100;
 /** `remind` untuk tagihan tetap yang jatuh tempo dalam ≤ 2 hari (F08-3). */
 const REMIND_WITHIN_DAYS = 2;
 
+/**
+ * `users u` ber-zona yang dikenal tzdata PostgreSQL. `@IsTimeZone()` memvalidasi dengan ICU Node,
+ * jadi zona yang lolos API belum tentu bisa dipakai `AT TIME ZONE`. Tanpa beda huruf besar/kecil,
+ * sama dengan pencarian zona PostgreSQL. Subquery tak berkorelasi: di-hash sekali per kueri.
+ */
+const PG_KNOWN_TIME_ZONE = `lower(u."timezone") IN (SELECT lower("name") FROM pg_timezone_names)`;
+
 const STATUS_WHERE: Record<
   RecurringStatusFilter,
   FindOptionsWhere<RecurringRule>
@@ -92,6 +99,11 @@ type RuleFields = Pick<
 interface DueRule {
   id: string;
   userId: string;
+}
+
+interface UnsupportedTimezoneUser {
+  id: string;
+  timezone: string;
 }
 
 /**
@@ -322,13 +334,22 @@ export class RecurringService extends UserScopedService<RecurringRule> {
    * pengguna pada `now` (zona efektif `users.timezone`), berhalaman kursor `id`. Per aturan satu
    * transaksi DB di bawah `lockUserWrites`; kegagalan tak terduga satu aturan di-rollback, dicatat,
    * dan tidak menghentikan aturan lain. Idempoten: id transaksi deterministik (`duplicate`).
+   * Pengguna ber-aturan aktif yang zonanya tidak dikenal PostgreSQL dilewati tanpa mengubah
+   * aturannya, dicatat `warn` sekali per pemanggilan, dan dihitung di `unsupportedTimezone`.
    */
   async generateDue(now: Date): Promise<GenerateDueResult> {
+    const unsupported = await this.unsupportedTimezoneUsers();
+    for (const { id, timezone } of unsupported) {
+      this.logger.warn(
+        `Transaksi berulang dilewati untuk userId=${id}: zona waktu "${timezone}" tidak dikenal PostgreSQL; aturannya tetap tersimpan`,
+      );
+    }
     const total: GenerateDueResult = {
       rules: 0,
       created: 0,
       skipped: 0,
       failed: 0,
+      unsupportedTimezone: unsupported.length,
     };
     let cursor: string | null = null;
 
@@ -356,6 +377,8 @@ export class RecurringService extends UserScopedService<RecurringRule> {
   /**
    * Batas atas konstan (tanggal UTC + 14 jam, zona paling timur) membuat indeks parsial
    * `IDX_recurring_rules_nextRunOn_active` terpakai; perbandingan per zona pengguna menyaring sisanya.
+   * `CASE` (bukan `AND`, yang urutan evaluasinya tidak dijamin) memastikan `AT TIME ZONE` hanya
+   * dievaluasi untuk zona yang dikenal PostgreSQL; zona lain akan menggagalkan seluruh kueri.
    */
   private dueRules(now: Date, cursor: string | null): Promise<DueRule[]> {
     return this.rules.manager.query<DueRule[]>(
@@ -364,11 +387,29 @@ export class RecurringService extends UserScopedService<RecurringRule> {
        JOIN "users" u ON u."id" = r."userId"
        WHERE r."pausedAt" IS NULL
          AND r."nextRunOn" <= (($1::timestamptz AT TIME ZONE 'UTC') + interval '14 hours')::date
-         AND r."nextRunOn" <= ($1::timestamptz AT TIME ZONE u."timezone")::date
+         AND CASE
+               WHEN ${PG_KNOWN_TIME_ZONE}
+               THEN r."nextRunOn" <= ($1::timestamptz AT TIME ZONE u."timezone")::date
+               ELSE false
+             END
          AND ($2::uuid IS NULL OR r."id" > $2::uuid)
        ORDER BY r."id"
        LIMIT $3`,
       [now.toISOString(), cursor, RULE_BATCH_SIZE],
+    );
+  }
+
+  /** Pengguna ber-aturan aktif (tidak dijeda) yang zonanya tidak dikenal PostgreSQL. */
+  private unsupportedTimezoneUsers(): Promise<UnsupportedTimezoneUser[]> {
+    return this.rules.manager.query<UnsupportedTimezoneUser[]>(
+      `SELECT u."id", u."timezone"
+       FROM "users" u
+       WHERE NOT (${PG_KNOWN_TIME_ZONE})
+         AND EXISTS (
+           SELECT 1 FROM "recurring_rules" r
+           WHERE r."userId" = u."id" AND r."pausedAt" IS NULL
+         )
+       ORDER BY u."id"`,
     );
   }
 

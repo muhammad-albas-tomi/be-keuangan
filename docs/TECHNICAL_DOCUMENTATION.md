@@ -884,12 +884,12 @@ Modul `src/modules/jobs/` (`JobsModule`: `ScheduleModule.forRoot()`, mengimpor `
 | # | Nama di log | Pemanggilan | `done` | Rincian |
 | --- | --- | --- | --- | --- |
 | 1 | `pending-timezones` | `UsersService.applyPendingTimezones(now)` → `{applied, failed}` | `applied` | §8.1 |
-| 2 | `recurring-transactions` | `RecurringService.generateDue(now)` → `{rules, created, skipped, failed}` | `created + skipped` | §8.11 |
+| 2 | `recurring-transactions` | `RecurringService.generateDue(now)` → `{rules, created, skipped, failed, unsupportedTimezone}` | `created + skipped` | §8.11 |
 | 3 | `daily-snapshots` | `SnapshotService.generateMissing(now)` → `{users, created, failed}` | `created` | §8.10 |
 
 Urutan: zona tertunda dulu supaya dua langkah berikutnya memakai zona efektif yang baru; transaksi berulang sebelum snapshot supaya kemunculan kemarin (termasuk penyusulan) sudah terhitung di snapshot kemarin. `skipped` ikut `done` karena aturan dimajukan dan `lastError` terisi.
 
-**Isolasi langkah (D-45).** Tiap langkah dibungkus `try/catch`: langkah yang melempar dicatat dan langkah berikutnya **tetap jalan**; `run` tidak melempar karena langkah, dan kunci dilepas di `finally`. Kegagalan per unit (pengguna/aturan) sudah diisolasi di dalam langkah (transaksi sendiri, dihitung `failed`). Kasus langkah gagal total yang diketahui: `generateDue` memilih kandidat dengan `AT TIME ZONE users.timezone` (tzdata PostgreSQL), sedangkan `@IsTimeZone()` memvalidasi dengan ICU Node; zona yang dikenal Node tetapi tidak oleh PostgreSQL menggagalkan query kandidat untuk **semua** pengguna. Isolasi menjaga zona tertunda dan snapshot tetap jalan, dan error-nya muncul di setiap tick sampai data diperbaiki.
+**Isolasi langkah (D-45).** Tiap langkah dibungkus `try/catch`: langkah yang melempar dicatat dan langkah berikutnya **tetap jalan**; `run` tidak melempar karena langkah, dan kunci dilepas di `finally`. Kegagalan per unit (pengguna/aturan) sudah diisolasi di dalam langkah (transaksi sendiri, dihitung `failed`). Zona yang dikenal ICU Node (`@IsTimeZone()`) tetapi tidak oleh tzdata PostgreSQL tidak lagi menggagalkan langkah transaksi berulang: pengguna itu dilewati dan dihitung (`unsupportedTimezone`, D-51); zona tertunda dan snapshot memakai konversi JS, bukan `AT TIME ZONE`.
 
 **Log (konteks `SchedulerRunner`).**
 
@@ -897,7 +897,7 @@ Urutan: zona tertunda dulu supaya dua langkah berikutnya memakai zona efektif ya
 | --- | --- | --- |
 | `error` | `Langkah worker "<nama>" gagal; langkah berikutnya tetap jalan` + stack | langkah melempar |
 | `warn` | `Langkah worker "<nama>": <n> gagal (<angka>); rincian di log error sebelumnya` | `failed` > 0; rincian per id dicatat `error` oleh `UsersService`/`RecurringService`/`SnapshotService` |
-| `log` | `Tick worker <now ISO>: pending-timezones(applied=1 failed=0); recurring-transactions(rules=2 created=2 skipped=0 failed=0); daily-snapshots(users=1 created=1 failed=0)` | hanya bila Σ `done` > 0; langkah yang melempar ditulis `<nama>(ERROR)` |
+| `log` | `Tick worker <now ISO>: pending-timezones(applied=1 failed=0); recurring-transactions(rules=2 created=2 skipped=0 failed=0 unsupportedTimezone=0); daily-snapshots(users=1 created=1 failed=0)` | hanya bila Σ `done` > 0; langkah yang melempar ditulis `<nama>(ERROR)` |
 | `error` | `Tick worker gagal` + stack | koneksi/kunci gagal (di luar langkah); tidak dilempar dari cron |
 
 Tick tanpa pekerjaan dan tanpa kegagalan tidak menulis apa pun (288 tick per hari).
@@ -978,7 +978,7 @@ Aturan pengguna lain → 404 `notFound`. Akun/kategori pengguna lain → 400 `ac
 
 **Pengingat (`GET /recurring/upcoming`, F08-3, D-43).** `days` 1–31 (default 7). Per aturan aktif: `dueOn` = kemunculan pertama ≥ max(hari ini, `nextRunOn`) (aturan yang tertinggal worker → hari ini). Masuk bila `daysUntil = dueOn − hari ini < days` (jendela hari ini … hari ini + days − 1). `isFixedBill` = expense dengan kategori `kind = fixed`; `remind = isFixedBill && daysUntil ≤ 2`. Urut `dueOn`, lalu `name`.
 
-**Worker `RecurringService.generateDue(now) → {rules, created, skipped, failed}` (kontrak S3 §3.1, §7.2).**
+**Worker `RecurringService.generateDue(now) → {rules, created, skipped, failed, unsupportedTimezone}` (kontrak S3 §3.1, §7.2).**
 - Kandidat: `pausedAt IS NULL AND nextRunOn ≤ (now AT TIME ZONE users.timezone)::date`, kursor `recurring_rules.id` (100 per halaman). Batas tambahan konstan `nextRunOn ≤ (now UTC + 14 jam)::date` membuat indeks parsial `IDX_recurring_rules_nextRunOn_active` terpakai.
 - Per aturan satu transaksi + `lockUserWrites(userId)`; aturan dibaca ulang setelah kunci. Kemunculan dari `nextRunOn` maju sampai hari ini, tertua dulu:
   - `dueOn` < hari ini − 31 → dilewati tanpa dibuat (`skipped`), tanpa batas jumlah (D-42).
@@ -986,11 +986,12 @@ Aturan pengguna lain → 404 `notFound`. Akun/kategori pengguna lain → 400 `ac
   - `created`/`duplicate` → `lastError = null`; `rejected` → `lastError = errors[0].code`; `conflict` → `lastError = 'conflict'`. Kemunculan yang ditolak dilewati (`skipped`) dan tidak diulang.
   - `lastRunOn` = `dueOn` terakhir yang diproses; `nextRunOn` = kemunculan berikutnya (tidak pernah `null` untuk aturan aktif).
 - Operasi writer (tabel kontrak §3.1): `id = clientId = UUIDv5(namespace konstan, "<ruleId>:<dueOn>")` (`occurrence.ts`, `node:crypto` SHA-1; namespace `5d0b5c8e-7f1a-4c36-9a43-2f6c1e8b7d21` tidak boleh diubah), `baseVersion: null`, `source: 'recurring'`, `type/accountId/categoryId/amount` dari aturan saat itu, `occurredOn = dueOn`, `occurredAt` = 00:00 waktu dinding zona pengguna pada `dueOn`, ber-offset (`zonedIsoFormatter`); bila 00:00 dilompati DST (mis. America/Santiago) → instan valid pertama hari itu. `note = (rule.note ?? rule.name)` dipotong 200.
-- Exception satu aturan → rollback transaksi aturan itu (`nextRunOn` tidak maju), `Logger.error` dengan `ruleId`/`userId`, `failed += 1`, aturan lain tetap jalan. Query kandidat yang gagal (mis. zona tidak dikenal PostgreSQL) menggagalkan seluruh langkah: lihat isolasi §8.9.
+- Exception satu aturan → rollback transaksi aturan itu (`nextRunOn` tidak maju), `Logger.error` dengan `ruleId`/`userId`, `failed += 1`, aturan lain tetap jalan.
+- Pengguna yang `users.timezone`-nya tidak ada di `pg_timezone_names` (tanpa beda huruf) dilewati oleh kueri kandidat (`CASE`, sehingga `AT TIME ZONE` tidak pernah dievaluasi untuk zona itu), dicatat `Logger.warn` dengan `userId` sekali per pemanggilan bila punya aturan aktif, dan dihitung di `unsupportedTimezone`; aturannya tidak diubah dan diproses begitu zonanya valid (D-51).
 - Idempoten: `now` sama diulang tidak menambah baris (`nextRunOn` sudah maju; bila diproses ulang, writer `duplicate`, termasuk baris yang sudah dihapus pengguna, yang tidak dihidupkan lagi). Transaksi hasil worker sampai ke klien lewat `GET /sync/transactions`; expense recurring kategori fleksibel menambah U.
 - Writer memeriksa `occurredOn ≤ hari ini + 1` dengan jam proses, bukan `now` (sama di produksi; uji memalsukan `Date`).
 
-**Uji.** `schedule.spec.ts` (aritmetika tanggal, kabisat 2000/2100/2028, mingguan semua hari, lintas tahun, tanggal 1/29/30/31 dan jepit Februari), `occurrence.spec.ts` (vektor UUID v5 RFC, determinisme, 00:00 beberapa zona termasuk lompatan DST Santiago). `test/recurring.e2e-spec.ts` (jam dipalsukan 2027-03-15 12:00 WIB): CRUD, semua error §3, IDOR, batas 50 termasuk 3 POST serentak, PATCH hanya ke depan, jeda/lanjut tanpa backfill, upcoming, hapus aturan tidak menghapus transaksi. `test/recurring-generator.e2e-spec.ts` (`now` disuntik, `Date` dipalsukan): bulanan 31 Jan → 28 Feb, field §3.1 dan pull sinkron, idempoten, penyusulan 31 hari, penolakan writer → `lastError`, kegagalan satu aturan.
+**Uji.** `schedule.spec.ts` (aritmetika tanggal, kabisat 2000/2100/2028, mingguan semua hari, lintas tahun, tanggal 1/29/30/31 dan jepit Februari), `occurrence.spec.ts` (vektor UUID v5 RFC, determinisme, 00:00 beberapa zona termasuk lompatan DST Santiago). `test/recurring.e2e-spec.ts` (jam dipalsukan 2027-03-15 12:00 WIB): CRUD, semua error §3, IDOR, batas 50 termasuk 3 POST serentak, PATCH hanya ke depan, jeda/lanjut tanpa backfill, upcoming, hapus aturan tidak menghapus transaksi. `test/recurring-generator.e2e-spec.ts` (`now` disuntik, `Date` dipalsukan): bulanan 31 Jan → 28 Feb, field §3.1 dan pull sinkron, idempoten, penyusulan 31 hari, penolakan writer → `lastError`, kegagalan satu aturan, zona tidak dikenal PostgreSQL (dilewati, dihitung, disusul setelah zona valid).
 
 ## 9. Selisih dokumentasi API (Scalar `/api/iqro`) vs kontrak
 
