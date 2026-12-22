@@ -14,8 +14,8 @@ export class QueryParameterDto extends PaginationDto {
   )
   @ApiPropertyOptional({
     description:
-      'Order by field(s) in format "field:direction". Multiple fields can be separated by comma.',
-    example: 'id:DESC,createdAt:ASC',
+      'Order by field(s) in format "field:direction", separated by comma. Only whitelisted fields are accepted (default `createdAt`, `name`; other fields → 400 `isIn`).',
+    example: 'createdAt:DESC',
     pattern:
       '^[a-zA-Z_][a-zA-Z0-9_]*:(ASC|DESC)(?:,[a-zA-Z_][a-zA-Z0-9_]*:(ASC|DESC))*$',
   })

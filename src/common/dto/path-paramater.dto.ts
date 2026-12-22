@@ -5,6 +5,6 @@ import { IsUUID } from 'class-validator';
 export class PathParameterDto {
   @IsUUID()
   @Type(() => String)
-  @ApiProperty()
+  @ApiProperty({ format: 'uuid' })
   id: string;
 }

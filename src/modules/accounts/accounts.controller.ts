@@ -26,6 +26,7 @@ import {
   CreateSwaggerExample,
   DetailSwaggerExample,
   ListSwaggerExample,
+  UnauthorizedSwaggerExample,
 } from 'src/common/swagger/swagger-example.response';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -120,6 +121,7 @@ export class AccountsController {
     summary: 'Hapus akun permanen; ditolak bila pernah dipakai transaksi',
   })
   @ApiNoContentResponse({ description: 'Akun terhapus.' })
+  @UnauthorizedSwaggerExample()
   @ApiNotFoundResponse({
     description: '`notFound`: akun tidak ada atau milik pengguna lain',
   })

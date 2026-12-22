@@ -89,7 +89,8 @@ export class ResponseBudgetDto {
   allocationTotal: number;
 
   @ApiProperty({
-    description: 'Σ jatah > F (peringatan, tidak memblokir; D-11).',
+    description:
+      'Σ jatah > max(F, 0) (peringatan, tidak memblokir; D-11). `false` bila F null atau Σ jatah 0.',
   })
   overAllocated: boolean;
 

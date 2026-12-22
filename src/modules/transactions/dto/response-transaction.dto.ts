@@ -29,11 +29,11 @@ export class ResponseTransactionDto {
   @Expose()
   accountId: string;
 
-  @ApiProperty({ format: 'uuid', nullable: true })
+  @ApiProperty({ type: String, format: 'uuid', nullable: true })
   @Expose()
   toAccountId: string | null;
 
-  @ApiProperty({ format: 'uuid', nullable: true })
+  @ApiProperty({ type: String, format: 'uuid', nullable: true })
   @Expose()
   categoryId: string | null;
 

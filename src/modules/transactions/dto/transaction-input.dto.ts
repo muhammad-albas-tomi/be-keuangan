@@ -33,6 +33,7 @@ export class TransactionInputDto {
   accountId: string;
 
   @ApiProperty({
+    type: String,
     format: 'uuid',
     nullable: true,
     description: 'Akun tujuan; wajib untuk transfer, null selain itu',
@@ -42,6 +43,7 @@ export class TransactionInputDto {
   toAccountId: string | null;
 
   @ApiProperty({
+    type: String,
     format: 'uuid',
     nullable: true,
     description:

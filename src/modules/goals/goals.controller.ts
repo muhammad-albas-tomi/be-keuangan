@@ -24,6 +24,7 @@ import {
   CreateSwaggerExample,
   DetailSwaggerExample,
   ListSwaggerExample,
+  UnauthorizedSwaggerExample,
 } from 'src/common/swagger/swagger-example.response';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -71,7 +72,13 @@ export class GoalsController {
     CreateGoalDto,
     ResponseGoalDto,
     false,
-    'Membuat target. Target aktif pertama otomatis menjadi utama; 400 `goalUnrealistic` (BR-5, `detail` memuat `maxRealistic`), `deadlineInPast`; 409 `goalLimitReached`',
+    'Membuat target. Target aktif pertama otomatis menjadi utama',
+    {
+      badRequest:
+        '`goalUnrealistic` (BR-5, `detail` memuat `maxRealistic`), `deadlineInPast`, `deadlineNotAllowed` (batas belanja bertenggat), `savedAmountNotAllowed`',
+      conflict:
+        '`goalLimitReached` (sudah 3 target aktif), `goalPrimaryConflict` (balapan target utama; coba lagi)',
+    },
   )
   async create(
     @CurrentUser('id') userId: string,
@@ -83,7 +90,16 @@ export class GoalsController {
   @Patch(':id')
   @DetailSwaggerExample(
     ResponseGoalDto,
-    'Ubah target; `isPrimary: true` ganti utama, `archived` arsip/buka arsip (409 `goalLimitReached`)',
+    'Ubah target; `isPrimary: true` ganti utama, `archived` arsip/buka arsip',
+    {
+      errors: {
+        badRequest:
+          '`goalUnrealistic`, `deadlineInPast`, `deadlineNotAllowed`, `savedAmountNotAllowed`, `goalArchived` (`archived: true` + `isPrimary: true`)',
+        notFound: '`notFound`: target tidak ada atau milik pengguna lain',
+        conflict:
+          '`goalLimitReached` (buka arsip di atas 3 aktif), `goalPrimaryConflict` (balapan target utama; coba lagi)',
+      },
+    },
   )
   async update(
     @CurrentUser('id') userId: string,
@@ -100,6 +116,7 @@ export class GoalsController {
       'Hapus target permanen; bila utama, target aktif tertua dinaikkan menjadi utama',
   })
   @ApiNoContentResponse({ description: 'Target terhapus.' })
+  @UnauthorizedSwaggerExample()
   @ApiNotFoundResponse({
     description: '`notFound`: target tidak ada atau milik pengguna lain',
   })

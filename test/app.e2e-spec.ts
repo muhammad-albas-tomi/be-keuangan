@@ -140,6 +140,125 @@ describe('AppModule (smoke e2e)', () => {
     );
   });
 
+  it('dokumen OpenAPI S2 bertipe sesuai kontrak §3 (envelope sinkron, id nullable, operasi, 401, kode error)', () => {
+    const { paths, components } = SwaggerModule.createDocument(
+      app,
+      new DocumentBuilder().addBearerAuth().build(),
+    );
+    const schemas = components?.schemas;
+    const ref = (name: string) => ({ $ref: `#/components/schemas/${name}` });
+
+    // Sync 200 = envelope `{ data: SyncResultDto[] }`, bukan array telanjang (kontrak #21).
+    const sync = paths['/api/v1/sync/transactions'];
+    expect(sync?.post?.responses['200']).toMatchObject({
+      content: { 'application/json': { schema: ref('ResponseSyncPushDto') } },
+    });
+    expect(schemas?.ResponseSyncPushDto).toMatchObject({
+      required: ['data'],
+      properties: {
+        data: { type: 'array', items: ref('ResponseSyncResultDto') },
+      },
+    });
+    expect(schemas?.ResponseSyncResultDto).toMatchObject({
+      properties: {
+        transaction: { nullable: true, allOf: [ref('ResponseTransactionDto')] },
+      },
+    });
+    // Id nullable bertipe string (bukan `object` dari refleksi `string | null`), juga di input.
+    for (const name of ['ResponseTransactionDto', 'TransactionInputDto']) {
+      expect(schemas?.[name]).toMatchObject({
+        properties: {
+          toAccountId: { type: 'string', format: 'uuid', nullable: true },
+          categoryId: { type: 'string', format: 'uuid', nullable: true },
+        },
+      });
+    }
+    // Operasi push = salah satu dari dua bentuk `SyncOperation` (kontrak §3.2).
+    expect(schemas?.PushSyncDto).toMatchObject({
+      properties: {
+        operations: {
+          items: {
+            oneOf: [
+              ref('SyncUpsertOperationDto'),
+              ref('SyncDeleteOperationDto'),
+            ],
+          },
+        },
+      },
+    });
+    expect(schemas?.SyncUpsertOperationDto).toMatchObject({
+      required: ['clientId', 'id', 'baseVersion', 'data'],
+      properties: {
+        baseVersion: { type: 'number', nullable: true },
+        data: { allOf: [ref('TransactionInputDto')] },
+      },
+    });
+    expect(schemas?.SyncDeleteOperationDto).toMatchObject({
+      properties: { deleted: { enum: [true] } },
+    });
+    // `GET /budgets/current`: `data` null sebelum anggaran pertama (kontrak #13).
+    expect(
+      paths['/api/v1/budgets/current']?.get?.responses['200'],
+    ).toMatchObject({
+      content: {
+        'application/json': {
+          schema: {
+            allOf: [
+              {},
+              {
+                properties: {
+                  data: { nullable: true, allOf: [ref('ResponseBudgetDto')] },
+                },
+              },
+            ],
+          },
+        },
+      },
+    });
+
+    // 401 terdokumentasi di rute sinkron dan DELETE (guard mengirimnya).
+    for (const operation of [
+      sync?.post,
+      sync?.get,
+      paths['/api/v1/goals/{id}']?.delete,
+      paths['/api/v1/accounts/{id}']?.delete,
+    ]) {
+      expect(operation?.responses).toHaveProperty('401');
+    }
+
+    // Kode error §3.7 disebut di deskripsi rute anggaran, amplop, dan target.
+    const mentions = (...codes: string[]): unknown => {
+      const pattern: unknown = expect.stringMatching(
+        new RegExp(codes.join('.*')),
+      );
+      return { description: pattern };
+    };
+    const allocation =
+      paths['/api/v1/budgets/current/allocations/{categoryId}']?.put;
+    expect(allocation?.responses['400']).toMatchObject(
+      mentions(
+        'categoryNotFlexible',
+        'incomeRequired',
+        'allocationExceedsFund',
+      ),
+    );
+    expect(allocation?.responses['404']).toMatchObject(
+      mentions('budgetNotFound'),
+    );
+    expect(
+      paths['/api/v1/budgets/current/allocations/move']?.post?.responses['400'],
+    ).toMatchObject(mentions('allocationInsufficient'));
+    expect(
+      paths['/api/v1/budgets/current']?.put?.responses['400'],
+    ).toMatchObject(mentions('fixedItemCategoryInvalid'));
+    expect(paths['/api/v1/goals/{id}']?.patch?.responses['409']).toMatchObject(
+      mentions('goalLimitReached', 'goalPrimaryConflict'),
+    );
+    expect(paths['/api/v1/goals']?.post?.responses['400']).toMatchObject(
+      mentions('goalUnrealistic'),
+    );
+  });
+
   it.each([
     ['/api/v1/auth/register', 400],
     ['/api/v1/auth/login', 400],

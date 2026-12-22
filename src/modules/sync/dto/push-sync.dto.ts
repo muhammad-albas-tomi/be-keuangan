@@ -1,5 +1,9 @@
-import { ApiProperty } from '@nestjs/swagger';
+import { ApiExtraModels, ApiProperty, getSchemaPath } from '@nestjs/swagger';
 import { ArrayMaxSize, ArrayMinSize, IsArray } from 'class-validator';
+import {
+  SyncDeleteOperationDto,
+  SyncUpsertOperationDto,
+} from './sync-operation-doc.dto';
 
 export const SYNC_PUSH_MAX_OPERATIONS = 100;
 
@@ -12,10 +16,16 @@ export const SYNC_PUSH_MAX_OPERATIONS = 100;
  *
  * Urutan dekorator: yang paling bawah diperiksa lebih dulu (`isArray` mendahului `arrayMinSize`).
  */
+@ApiExtraModels(SyncUpsertOperationDto, SyncDeleteOperationDto)
 export class PushSyncDto {
   @ApiProperty({
     type: 'array',
-    items: { type: 'object', additionalProperties: true },
+    items: {
+      oneOf: [
+        { $ref: getSchemaPath(SyncUpsertOperationDto) },
+        { $ref: getSchemaPath(SyncDeleteOperationDto) },
+      ],
+    },
     minItems: 1,
     maxItems: SYNC_PUSH_MAX_OPERATIONS,
     description:

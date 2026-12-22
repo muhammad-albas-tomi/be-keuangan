@@ -23,6 +23,7 @@ export class BudgetsController {
   @DetailSwaggerExample(
     ResponseBudgetDto,
     'Anggaran periode berjalan (membuat periode baru dengan menyalin periode terakhir bila perlu). `data: null` = belum pernah ada anggaran',
+    { nullable: true },
   )
   async findCurrent(
     @CurrentUser('id') userId: string,
@@ -38,6 +39,12 @@ export class BudgetsController {
   @DetailSwaggerExample(
     ResponseBudgetDto,
     'Mengisi pendapatan (P) dan/atau mengganti seluruh tagihan tetap periode berjalan',
+    {
+      errors: {
+        badRequest:
+          'validasi field (`attr` berindeks untuk butir: `fixedItems[i].amount`, dst.); `fixedItemCategoryInvalid` (`fixedItems[i].categoryId` bukan kategori tetap milik pengguna)',
+      },
+    },
   )
   async updateCurrent(
     @CurrentUser('id') userId: string,

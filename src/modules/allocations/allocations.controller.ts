@@ -33,6 +33,14 @@ export class AllocationsController {
   @DetailSwaggerExample(
     ResponseBudgetDto,
     'Memindah jatah antar kategori fleksibel (atomik, Σ jatah tidak berubah)',
+    {
+      errors: {
+        badRequest:
+          '`allocationSameCategory`, `categoryNotFlexible`, `allocationInsufficient` (amount melebihi jatah asal)',
+        notFound:
+          '`budgetNotFound` (belum ada anggaran periode berjalan); `notFound` (kategori tidak ada atau milik pengguna lain)',
+      },
+    },
   )
   async move(
     @CurrentUser('id') userId: string,
@@ -53,6 +61,14 @@ export class AllocationsController {
   @DetailSwaggerExample(
     ResponseBudgetDto,
     'Menulis jatah kategori fleksibel (Σ jatah ≤ F). `amount: null` menghapus jatah',
+    {
+      errors: {
+        badRequest:
+          '`categoryNotFlexible`, `incomeRequired` (income null), `allocationExceedsFund` (Σ jatah > max(F, 0))',
+        notFound:
+          '`budgetNotFound` (belum ada anggaran periode berjalan); `notFound` (kategori tidak ada atau milik pengguna lain)',
+      },
+    },
   )
   async set(
     @CurrentUser('id') userId: string,

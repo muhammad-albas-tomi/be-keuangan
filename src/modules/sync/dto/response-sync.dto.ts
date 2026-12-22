@@ -57,6 +57,12 @@ export class ResponseSyncResultDto {
   errors: ResponseSyncErrorDto[] | null;
 }
 
+/** Respons push: envelope `{ data }` standar (kontrak §3.3 #21), satu hasil per operasi. */
+export class ResponseSyncPushDto {
+  @ApiProperty({ type: [ResponseSyncResultDto] })
+  data: ResponseSyncResultDto[];
+}
+
 export class ResponseSyncPullMetaDto {
   @ApiProperty({
     description:

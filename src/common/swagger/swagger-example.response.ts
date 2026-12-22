@@ -28,10 +28,24 @@ interface Model {
   new (...args: object[]): object;
 }
 
+/**
+ * Catatan kode error per rute, ditambahkan ke deskripsi respons 400/404/409 generik
+ * (mis. `{ badRequest: '`incomeRequired`, `allocationExceedsFund`' }`). Hanya dokumentasi.
+ */
+export interface ErrorNotes {
+  badRequest?: string;
+  notFound?: string;
+  conflict?: string;
+}
+
+const withNote = (base: string, note?: string): string =>
+  note ? `${base}: ${note}` : base;
+
 function successSchema(
   data: Model,
   isArray: boolean = false,
   isMeta: boolean = false,
+  isNullable: boolean = false,
 ): SchemaObject {
   let meta: SchemaObject | undefined = undefined;
   if (isMeta) {
@@ -39,9 +53,9 @@ function successSchema(
       example: new BasePaginationResponse(),
     };
   }
-  let dataValue: object = {
-    $ref: getSchemaPath(data),
-  };
+  let dataValue: object = isNullable
+    ? { nullable: true, allOf: [{ $ref: getSchemaPath(data) }] }
+    : { $ref: getSchemaPath(data) };
   if (isArray) {
     dataValue = {
       type: 'array',
@@ -98,10 +112,10 @@ function listSuccessResponse(data: Model) {
   });
 }
 
-function detailSuccessResponse(data: Model) {
+function detailSuccessResponse(data: Model, isNullable = false) {
   return ApiOkResponse({
     description: 'Success',
-    schema: successSchema(data),
+    schema: successSchema(data, false, false, isNullable),
   });
 }
 
@@ -138,29 +152,22 @@ function errorUnauthorizedResponse() {
     'notAuthenticated',
     'Authentication credentials not provided.',
   );
-  const expiredAuthResponse = new BaseExceptionResponse(
-    'expiredCredential',
-    'Your credentials have expired.',
-  );
   const invalidAuthResponse = new BaseExceptionResponse(
-    'invalidCredential',
-    'Your credentials is invalid.',
+    'tokenInvalid',
+    'Access token is invalid or expired.',
   );
   const coreNotAuth = new BaseErrorResponse('clientError', [notAuthResponse]);
-  const coreExpiredAuth = new BaseErrorResponse('clientError', [
-    expiredAuthResponse,
-  ]);
   const coreInvalidAuth = new BaseErrorResponse('clientError', [
     invalidAuthResponse,
   ]);
   return ApiUnauthorizedResponse({
-    description: 'Unauthorized',
+    description:
+      'Unauthorized: `notAuthenticated` (tanpa Bearer) atau `tokenInvalid` (token rusak/kedaluwarsa, atau akun sudah dihapus)',
     content: {
       'application/json': {
         examples: {
-          notAuthenticate: { value: coreNotAuth },
-          expiredAuthenticate: { value: coreExpiredAuth },
-          invalidAuthenticate: { value: coreInvalidAuth },
+          notAuthenticated: { value: coreNotAuth },
+          tokenInvalid: { value: coreInvalidAuth },
         },
       },
     },
@@ -178,19 +185,19 @@ function errorForbiddenResponse() {
   });
 }
 
-function errorNotFoundResponse() {
+function errorNotFoundResponse(note?: string) {
   const errorsResponse = new BaseExceptionResponse(
     'notFound',
     'Resource not found.',
     'fieldName',
   );
   return ApiNotFoundResponse({
-    description: 'Not Found',
+    description: withNote('Not Found', note),
     schema: errorSchema('clientError', errorsResponse),
   });
 }
 
-function errorBadRequestResponse() {
+function errorBadRequestResponse(note?: string) {
   const firstErrorResponse = new BaseExceptionResponse(
     'required',
     'This field is required.',
@@ -202,7 +209,7 @@ function errorBadRequestResponse() {
     'fieldName',
   );
   return ApiBadRequestResponse({
-    description: 'Bad Request',
+    description: withNote('Bad Request', note),
     schema: errorSchema('validationError', [
       firstErrorResponse,
       secondErrorResponse,
@@ -210,7 +217,7 @@ function errorBadRequestResponse() {
   });
 }
 
-function errorConflictResponse() {
+function errorConflictResponse(note?: string) {
   const firstErrorResponse = new BaseExceptionResponse(
     'duplicateError',
     'Duplicate value for unique field.',
@@ -218,7 +225,7 @@ function errorConflictResponse() {
   );
 
   return ApiConflictResponse({
-    description: 'Conflict',
+    description: withNote('Conflict', note),
     schema: errorSchema('duplicateError', [firstErrorResponse]),
   });
 }
@@ -245,15 +252,20 @@ function errorTooManyRequestResponse() {
   });
 }
 
-function basicError() {
+function basicError(note?: string) {
   return applyDecorators(
     errorUnauthorizedResponse(),
     errorForbiddenResponse(),
     errorUnsupportedMediaResponse(),
     errorServerResponse(),
     errorTooManyRequestResponse(),
-    errorBadRequestResponse(),
+    errorBadRequestResponse(note),
   );
+}
+
+/** Respons 401 standar (`notAuthenticated` / `tokenInvalid`) untuk rute yang tidak memakai helper lain. */
+export function UnauthorizedSwaggerExample() {
+  return errorUnauthorizedResponse();
 }
 
 export function ListSwaggerExample(data: Model, message: string) {
@@ -265,14 +277,18 @@ export function ListSwaggerExample(data: Model, message: string) {
   );
 }
 
-export function DetailSwaggerExample(data: Model, message?: string) {
+export function DetailSwaggerExample(
+  data: Model,
+  message?: string,
+  options: { nullable?: boolean; errors?: ErrorNotes } = {},
+) {
   return applyDecorators(
     ApiOperation({ summary: message }),
     ApiExtraModels(data),
-    detailSuccessResponse(data),
-    basicError(),
-    errorNotFoundResponse(),
-    errorConflictResponse(),
+    detailSuccessResponse(data, options.nullable),
+    basicError(options.errors?.badRequest),
+    errorNotFoundResponse(options.errors?.notFound),
+    errorConflictResponse(options.errors?.conflict),
   );
 }
 
@@ -281,13 +297,14 @@ export function CreateSwaggerExample(
   response: Model,
   isArray: boolean,
   message?: string,
+  errors?: ErrorNotes,
 ) {
   return applyDecorators(
     ApiOperation({ summary: message }),
     ApiExtraModels(data),
     createSuccessResponse(response, isArray),
-    basicError(),
-    errorConflictResponse(),
+    basicError(errors?.badRequest),
+    errorConflictResponse(errors?.conflict),
     ApiBody({
       type: data,
       isArray: isArray,

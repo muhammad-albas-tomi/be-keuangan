@@ -17,6 +17,7 @@ import {
 } from '@nestjs/swagger';
 import { plainToInstance } from 'class-transformer';
 import { BaseSuccessResponse } from 'src/common/bases/base.response';
+import { UnauthorizedSwaggerExample } from 'src/common/swagger/swagger-example.response';
 import { ResponseTransactionDto } from 'src/modules/transactions/dto/response-transaction.dto';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -24,6 +25,7 @@ import { PullSyncQueryDto } from './dto/pull-sync-query.dto';
 import { PushSyncDto } from './dto/push-sync.dto';
 import {
   ResponseSyncPullDto,
+  ResponseSyncPushDto,
   ResponseSyncResultDto,
 } from './dto/response-sync.dto';
 import { SyncService } from './sync.service';
@@ -52,7 +54,8 @@ export class SyncController {
     description:
       'Setiap operasi diproses berurutan dalam transaksi DB sendiri; batch tidak atomik. `clientId` yang sudah pernah diproses dibalas `duplicate` (atau hasil awal `conflict`/`rejected`). Operasi yang salah menjadi `rejected` per operasi, bukan 400.',
   })
-  @ApiOkResponse({ type: ResponseSyncResultDto, isArray: true })
+  @ApiOkResponse({ type: ResponseSyncPushDto })
+  @UnauthorizedSwaggerExample()
   @ApiBadRequestResponse({
     description:
       'Hanya amplop: `operations` hilang, bukan array, kosong, atau lebih dari 100 (`isArray`/`arrayMinSize`/`arrayMaxSize`).',
@@ -76,6 +79,7 @@ export class SyncController {
       'Tarik perubahan transaksi sejak kursor, urut `syncSeq`, termasuk tombstone',
   })
   @ApiOkResponse({ type: ResponseSyncPullDto })
+  @UnauthorizedSwaggerExample()
   @ApiBadRequestResponse({
     description:
       '`cursorInvalid` bila kursor bukan keluaran server; limit 1–500.',
