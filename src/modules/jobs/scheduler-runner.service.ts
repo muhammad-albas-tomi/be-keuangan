@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { Cron } from '@nestjs/schedule';
 import { EnvironmentVariables } from 'src/config/env.validation';
 import { DataSource } from 'typeorm';
+import { withAdvisoryLock } from './advisory-lock';
 import { SchedulerStep } from './interfaces/scheduler-step.interface';
 import {
   SCHEDULER_LOCK_KEY,
@@ -10,15 +11,14 @@ import {
   SCHEDULER_TICK_CRON,
 } from './jobs.constants';
 
-const TRY_LOCK_SQL = `SELECT pg_try_advisory_lock(hashtextextended($1, 0)) AS "locked"`;
-const UNLOCK_SQL = `SELECT pg_advisory_unlock(hashtextextended($1, 0))`;
-
 /**
  * Pelari worker terjadwal (K-S3-1a, kontrak S3 §7). Cron `tick` tiap 5 menit (UTC) memanggil
- * `run(new Date())` bila `SCHEDULER_ENABLED`. `run` mengambil kunci advisory sesi pada koneksi
- * khusus sehingga hanya satu instance (dan satu tick) yang berjalan; tick yang tidak mendapat
- * kunci selesai diam-diam. Langkah dijalankan berurutan; langkah yang gagal menghentikan tick itu
- * (tick berikutnya mengulang, semua langkah idempoten) dan kunci tetap dilepas.
+ * `run(new Date())` bila `SCHEDULER_ENABLED`. `run` mengambil kunci advisory sesi sehingga hanya
+ * satu instance (dan satu tick) yang berjalan; tick yang tidak mendapat kunci selesai diam-diam.
+ *
+ * Langkah dijalankan berurutan dan TERISOLASI (D-45): langkah yang melempar dicatat (`error`,
+ * nama langkah) dan langkah berikutnya tetap jalan; tick berikutnya mengulang (semua idempoten).
+ * Langkah dengan `failed` > 0 dicatat `warn`; ringkasan satu baris `log` hanya bila ada pekerjaan.
  */
 @Injectable()
 export class SchedulerRunner {
@@ -36,6 +36,7 @@ export class SchedulerRunner {
     try {
       await this.run(new Date());
     } catch (error) {
+      // Hanya kegagalan di luar langkah (koneksi/kunci); error langkah sudah ditangani `runSteps`.
       this.logger.error(
         'Tick worker gagal',
         error instanceof Error ? error.stack : String(error),
@@ -48,25 +49,44 @@ export class SchedulerRunner {
    * lain (tidak ada langkah yang dijalankan). Tes memanggil ini langsung, tanpa cron.
    */
   async run(now: Date): Promise<boolean> {
-    // Kunci sesi terikat ke koneksi: ambil dan lepas di koneksi yang sama, bukan lewat pool.
-    const runner = this.dataSource.createQueryRunner();
-    await runner.connect();
-    try {
-      const [{ locked }] = (await runner.query(TRY_LOCK_SQL, [
-        SCHEDULER_LOCK_KEY,
-      ])) as { locked: boolean }[];
-      if (!locked) return false;
+    const { acquired } = await withAdvisoryLock(
+      this.dataSource,
+      SCHEDULER_LOCK_KEY,
+      () => this.runSteps(now),
+    );
+    return acquired;
+  }
 
+  private async runSteps(now: Date): Promise<void> {
+    const summary: string[] = [];
+    let done = 0;
+
+    for (const step of this.steps) {
       try {
-        for (const step of this.steps) {
-          await step.run(now);
+        const result = await step.run(now);
+        const counts = Object.entries(result.counts)
+          .map(([key, value]) => `${key}=${value}`)
+          .join(' ');
+        done += result.done;
+        summary.push(`${step.name}(${counts})`);
+        if (result.failed > 0) {
+          this.logger.warn(
+            `Langkah worker "${step.name}": ${result.failed} gagal (${counts}); rincian di log error sebelumnya`,
+          );
         }
-      } finally {
-        await runner.query(UNLOCK_SQL, [SCHEDULER_LOCK_KEY]);
+      } catch (error) {
+        summary.push(`${step.name}(ERROR)`);
+        this.logger.error(
+          `Langkah worker "${step.name}" gagal; langkah berikutnya tetap jalan`,
+          error instanceof Error ? error.stack : String(error),
+        );
       }
-      return true;
-    } finally {
-      await runner.release();
+    }
+
+    if (done > 0) {
+      this.logger.log(
+        `Tick worker ${now.toISOString()}: ${summary.join('; ')}`,
+      );
     }
   }
 }

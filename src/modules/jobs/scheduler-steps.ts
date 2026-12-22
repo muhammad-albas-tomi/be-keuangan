@@ -1,0 +1,49 @@
+import { SnapshotService } from '../daily-limit/snapshot.service';
+import { RecurringService } from '../recurring/recurring.service';
+import { UsersService } from '../users/users.service';
+import { SchedulerStep } from './interfaces/scheduler-step.interface';
+
+/**
+ * Langkah tick berurutan (kontrak S3 §7): zona waktu tertunda dulu supaya dua langkah berikutnya
+ * memakai zona efektif yang baru, lalu transaksi berulang sebelum snapshot supaya transaksi yang
+ * jatuh tempo kemarin (catch-up) sudah ikut terhitung di snapshot kemarin. Method dipanggil lewat
+ * properti saat langkah jalan (tidak di-bind), jadi spy tes pada instance service tetap berlaku.
+ */
+export function schedulerSteps(
+  users: UsersService,
+  recurring: RecurringService,
+  snapshots: SnapshotService,
+): SchedulerStep[] {
+  return [
+    {
+      name: 'pending-timezones',
+      run: async (now) => {
+        const result = await users.applyPendingTimezones(now);
+        return { done: result.applied, failed: result.failed, counts: result };
+      },
+    },
+    {
+      name: 'recurring-transactions',
+      run: async (now) => {
+        const result = await recurring.generateDue(now);
+        // `skipped` ikut dihitung: aturan dimajukan dan `lastError` terisi, layak muncul di log.
+        return {
+          done: result.created + result.skipped,
+          failed: result.failed,
+          counts: { ...result },
+        };
+      },
+    },
+    {
+      name: 'daily-snapshots',
+      run: async (now) => {
+        const result = await snapshots.generateMissing(now);
+        return {
+          done: result.created,
+          failed: result.failed,
+          counts: { ...result },
+        };
+      },
+    },
+  ];
+}

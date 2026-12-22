@@ -1,0 +1,410 @@
+import { Logger } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { NestExpressApplication } from '@nestjs/platform-express';
+import { EnvironmentVariables } from 'src/config/env.validation';
+import { DailySnapshot } from 'src/modules/daily-limit/entities/daily-snapshot.entity';
+import { SnapshotService } from 'src/modules/daily-limit/snapshot.service';
+import { CleanupService } from 'src/modules/jobs/cleanup.service';
+import { CLEANUP_BATCH_SIZE } from 'src/modules/jobs/jobs.constants';
+import { JobsModule } from 'src/modules/jobs/jobs.module';
+import { SchedulerRunner } from 'src/modules/jobs/scheduler-runner.service';
+import { RecurringRule } from 'src/modules/recurring/entities/recurring-rule.entity';
+import { RecurringService } from 'src/modules/recurring/recurring.service';
+import { Transaction } from 'src/modules/transactions/entities/transaction.entity';
+import { User } from 'src/modules/users/entities/user.entity';
+import { UsersService } from 'src/modules/users/users.service';
+import { DataSource } from 'typeorm';
+import { createTestApp } from './utils/app';
+import { createAccount, createCategory, createUser } from './utils/factories';
+import { createBudget } from './utils/planning-factories';
+import {
+  createDailySnapshot,
+  createRecurringRule,
+} from './utils/sprint3-factories';
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * 2027-01-06 00:10 di Asia/Jakarta (zona efektif) dan 02:10 di Asia/Tokyo (zona tertunda,
+ * berlaku 2027-01-06): satu tick menerapkan Tokyo, membuat kemunculan 01-05 dan 01-06 aturan
+ * harian, lalu snapshot 01-05 (kemarin; 01-01..01-04 sudah ada).
+ */
+const TICK_AT = '2027-01-05T17:10:00.000Z';
+
+type StepName =
+  'pending-timezones' | 'recurring-transactions' | 'daily-snapshots';
+
+/**
+ * Worker S3 (kontrak §7, S3-BE-7) lewat `JobsModule` utuh: `SchedulerRunner.run(now)` dan
+ * `CleanupService.run(now)` dipanggil langsung dengan `now` disuntik (`SCHEDULER_ENABLED=false`
+ * di harness). Jam proses (`Date`) dipalsukan ke `now` yang sama karena writer dan
+ * `BudgetsService.ensureCurrent` memakai jam proses. Tiap tes mulai dari DB tanpa pengguna.
+ */
+describe('Worker terjadwal S3 (e2e)', () => {
+  let app: NestExpressApplication;
+  let ds: DataSource;
+  let runner: SchedulerRunner;
+  let cleanup: CleanupService;
+  let users: UsersService;
+  let recurring: RecurringService;
+  let snapshots: SnapshotService;
+
+  const at = (iso: string): Date => {
+    const now = new Date(iso);
+    jest.setSystemTime(now);
+    return now;
+  };
+
+  /** Satu pengguna dengan zona tertunda jatuh tempo, aturan harian jatuh tempo, snapshot s.d. 01-04. */
+  const seedWorld = async () => {
+    const user = await createUser(ds, {
+      timezone: 'Asia/Jakarta',
+      pendingTimezone: 'Asia/Tokyo',
+      pendingTimezoneEffectiveOn: '2027-01-06',
+    });
+    await createBudget(ds, {
+      userId: user.id,
+      income: 5_000_000,
+      fixedTotal: 1_900_000,
+    });
+    for (const date of [
+      '2027-01-01',
+      '2027-01-02',
+      '2027-01-03',
+      '2027-01-04',
+    ]) {
+      await createDailySnapshot(ds, { userId: user.id, date });
+    }
+    const rule = await createRecurringRule(ds, {
+      userId: user.id,
+      accountId: (await createAccount(ds, user.id)).id,
+      categoryId: (await createCategory(ds, user.id)).id,
+      amount: 25_000,
+      startOn: '2027-01-01',
+      lastRunOn: '2027-01-04',
+      nextRunOn: '2027-01-05',
+    });
+    return { user, rule };
+  };
+
+  const userRow = (id: string) =>
+    ds.getRepository(User).findOneByOrFail({ id });
+  const ruleRow = (id: string) =>
+    ds.getRepository(RecurringRule).findOneByOrFail({ id });
+  const transactionsOf = (userId: string) =>
+    ds.getRepository(Transaction).find({
+      where: { userId },
+      order: { occurredOn: 'ASC' },
+    });
+  const snapshotsOf = (userId: string) =>
+    ds.getRepository(DailySnapshot).find({
+      where: { userId },
+      order: { date: 'ASC' },
+    });
+
+  /** Seluruh keadaan yang bisa diubah tick, untuk uji idempoten. */
+  const stateOf = async (userId: string, ruleId: string) => ({
+    user: await userRow(userId),
+    rule: await ruleRow(ruleId),
+    transactions: await transactionsOf(userId),
+    snapshots: await snapshotsOf(userId),
+  });
+
+  beforeAll(async () => {
+    jest.useFakeTimers({
+      doNotFake: [
+        'hrtime',
+        'nextTick',
+        'performance',
+        'queueMicrotask',
+        'requestAnimationFrame',
+        'cancelAnimationFrame',
+        'requestIdleCallback',
+        'cancelIdleCallback',
+        'setImmediate',
+        'clearImmediate',
+        'setInterval',
+        'clearInterval',
+        'setTimeout',
+        'clearTimeout',
+      ],
+    });
+    app = await createTestApp({ imports: [JobsModule] });
+    ds = app.get(DataSource);
+    runner = app.get(SchedulerRunner);
+    cleanup = app.get(CleanupService);
+    users = app.get(UsersService, { strict: false });
+    recurring = app.get(RecurringService, { strict: false });
+    snapshots = app.get(SnapshotService, { strict: false });
+  });
+
+  beforeEach(async () => {
+    // Langkah worker dan pembersihan memproses semua pengguna (cascade ke semua tabel milik pengguna).
+    await ds.query('DELETE FROM "users"');
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  afterAll(async () => {
+    await app.close();
+    jest.useRealTimers();
+  });
+
+  describe('tick SchedulerRunner.run(now)', () => {
+    it('satu tick: zona tertunda diterapkan dulu, lalu transaksi berulang jatuh tempo, lalu snapshot kemarin', async () => {
+      const { user, rule } = await seedWorld();
+
+      await expect(runner.run(at(TICK_AT))).resolves.toBe(true);
+
+      expect(await userRow(user.id)).toMatchObject({
+        timezone: 'Asia/Tokyo',
+        pendingTimezone: null,
+        pendingTimezoneEffectiveOn: null,
+      });
+      // Dibuat setelah zona diterapkan: 00:00 Tokyo (+09:00), bukan Jakarta.
+      const transactions = await transactionsOf(user.id);
+      expect(
+        transactions.map((t) => ({
+          source: t.source,
+          amount: t.amount,
+          occurredOn: t.occurredOn,
+          occurredAt: t.occurredAt.toISOString(),
+        })),
+      ).toEqual([
+        {
+          source: 'recurring',
+          amount: 25_000,
+          occurredOn: '2027-01-05',
+          occurredAt: '2027-01-04T15:00:00.000Z',
+        },
+        {
+          source: 'recurring',
+          amount: 25_000,
+          occurredOn: '2027-01-06',
+          occurredAt: '2027-01-05T15:00:00.000Z',
+        },
+      ]);
+      expect(await ruleRow(rule.id)).toMatchObject({
+        lastRunOn: '2027-01-06',
+        nextRunOn: '2027-01-07',
+        lastError: null,
+      });
+      // Snapshot setelah transaksi berulang: kemunculan 01-05 ikut terhitung di snapshot 01-05.
+      const rows = await snapshotsOf(user.id);
+      expect(rows.map(({ date }) => date)).toEqual([
+        '2027-01-01',
+        '2027-01-02',
+        '2027-01-03',
+        '2027-01-04',
+        '2027-01-05',
+      ]);
+      expect(rows[4]).toMatchObject({
+        date: '2027-01-05',
+        daysLeft: 27,
+        totalDays: 31,
+        flexibleFund: 3_100_000,
+        spentBeforeToday: 0,
+        spent: 25_000,
+      });
+    });
+
+    it('tick yang sama diulang tidak mengubah apa pun (idempoten)', async () => {
+      const { user, rule } = await seedWorld();
+      const now = at(TICK_AT);
+      await runner.run(now);
+      const before = await stateOf(user.id, rule.id);
+
+      await expect(runner.run(now)).resolves.toBe(true);
+
+      expect(await stateOf(user.id, rule.id)).toEqual(before);
+    });
+
+    it.each<[StepName, () => jest.SpyInstance]>([
+      ['pending-timezones', () => jest.spyOn(users, 'applyPendingTimezones')],
+      ['recurring-transactions', () => jest.spyOn(recurring, 'generateDue')],
+      ['daily-snapshots', () => jest.spyOn(snapshots, 'generateMissing')],
+    ])(
+      'langkah %s melempar → dicatat error dengan nama langkah, dua langkah lain tetap menghasilkan data',
+      async (failing, spy) => {
+        const { user } = await seedWorld();
+        spy().mockRejectedValue(new Error('langkah dipaksa gagal'));
+        const error = jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => undefined);
+
+        await expect(runner.run(at(TICK_AT))).resolves.toBe(true);
+
+        expect(error).toHaveBeenCalledWith(
+          expect.stringContaining(`"${failing}" gagal`),
+          expect.stringContaining('langkah dipaksa gagal'),
+        );
+        const effects = {
+          'pending-timezones':
+            (await userRow(user.id)).pendingTimezone === null,
+          'recurring-transactions':
+            (await transactionsOf(user.id)).length === 2,
+          'daily-snapshots': (await snapshotsOf(user.id)).some(
+            ({ date }) => date === '2027-01-05',
+          ),
+        };
+        expect(effects).toEqual({
+          'pending-timezones': true,
+          'recurring-transactions': true,
+          'daily-snapshots': true,
+          [failing]: false,
+        });
+      },
+    );
+
+    it('dua run serentak → satu true dan satu false, tanpa duplikat; kunci pembersihan terpisah', async () => {
+      const { user, rule } = await seedWorld();
+      const now = at(TICK_AT);
+      // Tahan run pertama di dalam langkah pertama (kunci sudah dipegang) selama run kedua mencoba.
+      const original = users.applyPendingTimezones.bind(users);
+      let entered!: () => void;
+      let release!: () => void;
+      const inside = new Promise<void>((resolve) => (entered = resolve));
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      jest
+        .spyOn(users, 'applyPendingTimezones')
+        .mockImplementationOnce(async (when) => {
+          entered();
+          await gate;
+          return original(when);
+        });
+
+      const first = runner.run(now);
+      await inside;
+      const second = await runner.run(now);
+      // Pembersihan memakai kunci lain: tetap jalan selama tick memegang kuncinya.
+      const cleaned = await cleanup.run(now);
+      release();
+
+      expect([await first, second]).toEqual([true, false]);
+      expect(cleaned).toEqual({ syncReceipts: 0, refreshTokens: 0 });
+      const state = await stateOf(user.id, rule.id);
+      expect(state.transactions).toHaveLength(2);
+      expect(state.snapshots).toHaveLength(5);
+      // Kunci dilepas: run berikutnya mendapat kunci dan tidak membuat apa pun.
+      await expect(runner.run(now)).resolves.toBe(true);
+      expect(await stateOf(user.id, rule.id)).toEqual(state);
+    });
+
+    it('SCHEDULER_ENABLED=false → tick() dan cleanup tick() tidak melakukan apa pun', async () => {
+      const { user, rule } = await seedWorld();
+      const expired = await insertRefreshTokens(
+        user.id,
+        new Date(Date.parse(TICK_AT) - 365 * DAY_MS),
+        1,
+      );
+      at(TICK_AT);
+      const before = await stateOf(user.id, rule.id);
+      expect(
+        app
+          .get<ConfigService<EnvironmentVariables, true>>(ConfigService)
+          .get('SCHEDULER_ENABLED', { infer: true }),
+      ).toBe(false);
+
+      await runner.tick();
+      await cleanup.tick();
+
+      expect(await stateOf(user.id, rule.id)).toEqual(before);
+      expect(before.user.pendingTimezone).toBe('Asia/Tokyo');
+      expect(before.transactions).toEqual([]);
+      expect(await tokenExpiries()).toEqual([expired]);
+    });
+  });
+
+  describe('pembersihan harian CleanupService.run(now)', () => {
+    const NOW = new Date('2027-03-01T03:00:00.000Z');
+    const RECEIPT_CUTOFF = new Date(NOW.getTime() - 90 * DAY_MS);
+    const TOKEN_CUTOFF = new Date(NOW.getTime() - 7 * DAY_MS);
+    const ms = (date: Date, delta: number) => new Date(date.getTime() + delta);
+
+    it('menghapus receipt > 90 hari dan token kedaluwarsa > 7 hari per batch; batas tepat dan yang baru tersisa', async () => {
+      const user = await createUser(ds);
+      const oldReceipts = 2 * CLEANUP_BATCH_SIZE + 345;
+      await insertReceipts(user.id, ms(RECEIPT_CUTOFF, -DAY_MS), oldReceipts);
+      await insertReceipts(user.id, ms(RECEIPT_CUTOFF, -1), 1);
+      await insertReceipts(user.id, RECEIPT_CUTOFF, 1);
+      await insertReceipts(user.id, ms(NOW, -DAY_MS), 1);
+      const oldTokens = CLEANUP_BATCH_SIZE + 200;
+      await insertRefreshTokens(user.id, ms(TOKEN_CUTOFF, -DAY_MS), oldTokens);
+      await insertRefreshTokens(user.id, ms(TOKEN_CUTOFF, -1), 1);
+      await insertRefreshTokens(user.id, TOKEN_CUTOFF, 1);
+      await insertRefreshTokens(user.id, ms(NOW, -DAY_MS), 1);
+      // Dicabut tetapi belum kedaluwarsa: tetap disimpan untuk deteksi pemakaian ulang.
+      await insertRefreshTokens(user.id, ms(NOW, 30 * DAY_MS), 1, NOW);
+
+      await expect(cleanup.run(NOW)).resolves.toEqual({
+        syncReceipts: oldReceipts + 1,
+        refreshTokens: oldTokens + 1,
+      });
+
+      expect(await receiptTimes()).toEqual([
+        RECEIPT_CUTOFF.toISOString(),
+        ms(NOW, -DAY_MS).toISOString(),
+      ]);
+      expect(await tokenExpiries()).toEqual([
+        TOKEN_CUTOFF.toISOString(),
+        ms(NOW, -DAY_MS).toISOString(),
+        ms(NOW, 30 * DAY_MS).toISOString(),
+      ]);
+      // Putaran berikutnya tidak menemukan apa pun.
+      await expect(cleanup.run(NOW)).resolves.toEqual({
+        syncReceipts: 0,
+        refreshTokens: 0,
+      });
+    });
+  });
+
+  /** `count` receipt `rejected` dengan `createdAt` yang sama. */
+  async function insertReceipts(
+    userId: string,
+    createdAt: Date,
+    count: number,
+  ): Promise<void> {
+    await ds.query(
+      `INSERT INTO "sync_receipts" ("userId", "clientId", "status", "createdAt", "updatedAt")
+       SELECT $1, gen_random_uuid(), 'rejected', $2, $2 FROM generate_series(1, $3)`,
+      [userId, createdAt.toISOString(), count],
+    );
+  }
+
+  /** `count` refresh token dengan `expiresAt` yang sama; mengembalikan `expiresAt` ISO. */
+  async function insertRefreshTokens(
+    userId: string,
+    expiresAt: Date,
+    count: number,
+    revokedAt: Date | null = null,
+  ): Promise<string> {
+    await ds.query(
+      `INSERT INTO "refresh_tokens" ("userId", "tokenHash", "familyId", "expiresAt", "revokedAt")
+       SELECT $1, encode(sha256(gen_random_uuid()::text::bytea), 'hex'), gen_random_uuid(), $2, $3
+       FROM generate_series(1, $4)`,
+      [
+        userId,
+        expiresAt.toISOString(),
+        revokedAt?.toISOString() ?? null,
+        count,
+      ],
+    );
+    return expiresAt.toISOString();
+  }
+
+  async function receiptTimes(): Promise<string[]> {
+    const rows = await ds.query<{ at: Date }[]>(
+      `SELECT "createdAt" AS "at" FROM "sync_receipts" ORDER BY "createdAt"`,
+    );
+    return rows.map(({ at }) => at.toISOString());
+  }
+
+  async function tokenExpiries(): Promise<string[]> {
+    const rows = await ds.query<{ at: Date }[]>(
+      `SELECT "expiresAt" AS "at" FROM "refresh_tokens" ORDER BY "expiresAt"`,
+    );
+    return rows.map(({ at }) => at.toISOString());
+  }
+});

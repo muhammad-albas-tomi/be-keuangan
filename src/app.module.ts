@@ -9,7 +9,10 @@ import { AuthCoreModule } from './modules/auth/auth-core.module';
 import { AuthModule } from './modules/auth/auth.module';
 import { BudgetsModule } from './modules/budgets/budgets.module';
 import { CategoriesModule } from './modules/categories/categories.module';
+import { DailyLimitModule } from './modules/daily-limit/daily-limit.module';
 import { GoalsModule } from './modules/goals/goals.module';
+import { JobsModule } from './modules/jobs/jobs.module';
+import { RecurringModule } from './modules/recurring/recurring.module';
 import { SyncModule } from './modules/sync/sync.module';
 import { TransactionsModule } from './modules/transactions/transactions.module';
 import { UsersModule } from './modules/users/users.module';
@@ -31,6 +34,9 @@ import { UsersModule } from './modules/users/users.module';
     GoalsModule,
     AllocationsModule,
     SyncModule,
+    DailyLimitModule,
+    RecurringModule,
+    JobsModule,
   ],
   controllers: [],
   providers: globalProviders,

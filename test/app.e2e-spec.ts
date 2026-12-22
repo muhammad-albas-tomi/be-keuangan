@@ -38,7 +38,11 @@ interface BudgetBody {
 }
 
 interface MeBody {
-  data: { id: string; username: string };
+  data: { id: string; username: string; pendingTimezone: unknown };
+}
+
+interface DailyLimitBody {
+  data: { source: string; flexibleFund: number };
 }
 
 const ANY_STRING: unknown = expect.any(String);
@@ -48,7 +52,7 @@ const METHODS = ['get', 'post', 'put', 'patch', 'delete'] as const;
 type Method = (typeof METHODS)[number];
 
 /**
- * Seluruh rute terlindungi Sprint 1 + 2 (kontrak §2.3 S1, §3.3 S2). Parameter rute ditulis
+ * Seluruh rute terlindungi Sprint 1 + 2 + 3 (kontrak §2.3 S1, §3.3 S2, §1 S3). Parameter rute ditulis
  * `{nama}` (gaya OpenAPI) dan diganti `SOME_ID` saat dipanggil. Yang butuh Bearer harus 401, bukan 404.
  * Rute baru yang lupa didaftarkan di sini membuat tes dokumen OpenAPI di bawah gagal.
  */
@@ -75,6 +79,26 @@ const PROTECTED_ROUTES: [method: Method, path: string][] = [
   ['delete', '/api/v1/goals/{id}'],
   ['get', '/api/v1/sync/transactions'],
   ['post', '/api/v1/sync/transactions'],
+  // S3 #23–#28.
+  ['get', '/api/v1/daily-limit'],
+  ['get', '/api/v1/recurring'],
+  ['post', '/api/v1/recurring'],
+  ['get', '/api/v1/recurring/upcoming'],
+  ['patch', '/api/v1/recurring/{id}'],
+  ['delete', '/api/v1/recurring/{id}'],
+];
+
+/** Kode error baru kontrak S3 §8. */
+const S3_ERROR_CODES = [
+  'dateInFuture',
+  'snapshotNotFound',
+  'startOnInPast',
+  'scheduleFieldInvalid',
+  'recurringLimitReached',
+  'recurringTypeImmutable',
+  'accountHasRecurringRules',
+  'sourceNotAllowed',
+  'sourceImmutable',
 ];
 
 const withSomeId = (path: string): string => path.replace(/\{\w+\}/g, SOME_ID);
@@ -275,6 +299,236 @@ describe('AppModule (smoke e2e)', () => {
     });
   });
 
+  it('dokumen OpenAPI S3 sesuai kontrak §2–§5 dan §8 (rute baru, DTO, status, kode error)', () => {
+    const document = SwaggerModule.createDocument(
+      app,
+      new DocumentBuilder().addBearerAuth().build(),
+    );
+    const { paths, components } = document;
+    const schemas = components?.schemas;
+    const ref = (name: string) => ({ $ref: `#/components/schemas/${name}` });
+    const envelope = (name: string): object => ({
+      content: {
+        'application/json': {
+          schema: {
+            allOf: [{}, { properties: { data: ref(name) } }],
+          },
+        },
+      },
+    });
+    const mentions = (...codes: string[]): object => ({
+      description: expect.stringMatching(
+        new RegExp(codes.join('.*')),
+      ) as unknown,
+    });
+
+    // Setiap kode §8 terdokumentasi di suatu tempat (deskripsi respons atau field).
+    const text = JSON.stringify(document);
+    for (const code of S3_ERROR_CODES) {
+      expect(text).toContain(`\`${code}\``);
+    }
+
+    // #23 `GET /daily-limit`.
+    const dailyLimit = paths['/api/v1/daily-limit']?.get;
+    expect(dailyLimit?.responses['200']).toMatchObject(
+      envelope('ResponseDailyLimitDto'),
+    );
+    expect(dailyLimit?.responses['400']).toMatchObject(
+      mentions('dateInFuture', 'incomeRequired'),
+    );
+    expect(dailyLimit?.responses['404']).toMatchObject(
+      mentions('budgetNotFound', 'snapshotNotFound'),
+    );
+    expect(dailyLimit?.parameters).toEqual([
+      expect.objectContaining({ name: 'date', in: 'query', required: false }),
+    ]);
+    expect(schemas?.ResponseDailyLimitDto).toMatchObject({
+      properties: {
+        source: { enum: ['live', 'snapshot'] },
+        status: { enum: ['green', 'yellow', 'red'] },
+      },
+    });
+    expect(
+      (schemas?.ResponseDailyLimitDto as { required: string[] }).required,
+    ).toEqual([
+      'date',
+      'source',
+      'periodStart',
+      'periodEnd',
+      'totalDays',
+      'daysLeft',
+      'flexibleFund',
+      'spentBeforeToday',
+      'spentToday',
+      'limit',
+      'remainingToday',
+      'remainingPeriod',
+      'status',
+      'initialPlan',
+      'carryOver',
+    ]);
+
+    // #24–#28 `/recurring`.
+    const list = paths['/api/v1/recurring']?.get;
+    const orderBy = (list?.parameters ?? []).filter(
+      (parameter) => 'name' in parameter && parameter.name === 'orderBy',
+    );
+    expect(orderBy).toEqual([
+      expect.objectContaining({
+        description: expect.stringContaining('`nextRunOn`') as unknown,
+      }),
+    ]);
+    expect(list?.parameters).toContainEqual(
+      expect.objectContaining({
+        name: 'status',
+        schema: expect.objectContaining({
+          enum: ['active', 'paused', 'all'],
+          default: 'all',
+        }) as unknown,
+      }),
+    );
+    const create = paths['/api/v1/recurring']?.post;
+    expect(create?.responses['201']).toMatchObject(
+      envelope('ResponseRecurringRuleDto'),
+    );
+    expect(create?.responses['400']).toMatchObject(
+      mentions(
+        'startOnInPast',
+        'scheduleFieldInvalid',
+        'categoryRequired',
+        'categoryNotAllowed',
+        'accountNotFound',
+        'categoryNotFound',
+      ),
+    );
+    expect(create?.responses['409']).toMatchObject(
+      mentions('recurringLimitReached'),
+    );
+    const rule = paths['/api/v1/recurring/{id}'];
+    expect(rule?.patch?.responses['200']).toMatchObject(
+      envelope('ResponseRecurringRuleDto'),
+    );
+    expect(rule?.patch?.responses['400']).toMatchObject(
+      mentions('scheduleFieldInvalid', 'recurringTypeImmutable'),
+    );
+    expect(rule?.patch?.responses).toHaveProperty('404');
+    expect(Object.keys(rule?.delete?.responses ?? {}).sort()).toEqual([
+      '204',
+      '401',
+      '404',
+    ]);
+    expect(
+      paths['/api/v1/recurring/upcoming']?.get?.responses['200'],
+    ).toMatchObject({
+      content: {
+        'application/json': {
+          schema: {
+            properties: {
+              data: {
+                type: 'array',
+                items: ref('ResponseRecurringUpcomingDto'),
+              },
+            },
+          },
+        },
+      },
+    });
+    expect(
+      (schemas?.ResponseRecurringRuleDto as { required: string[] }).required,
+    ).toEqual([
+      'id',
+      'name',
+      'type',
+      'accountId',
+      'categoryId',
+      'amount',
+      'note',
+      'frequency',
+      'dayOfWeek',
+      'dayOfMonth',
+      'startOn',
+      'nextRunOn',
+      'lastRunOn',
+      'pausedAt',
+      'lastError',
+      'createdAt',
+      'updatedAt',
+    ]);
+    expect(schemas?.ResponseRecurringRuleDto).toMatchObject({
+      properties: {
+        type: { enum: ['expense', 'income'] },
+        frequency: { enum: ['daily', 'weekly', 'monthly'] },
+        categoryId: { type: 'string', nullable: true },
+        dayOfWeek: { type: 'number', nullable: true },
+        dayOfMonth: { type: 'number', nullable: true },
+        nextRunOn: { type: 'string', nullable: true },
+        lastRunOn: { type: 'string', nullable: true },
+        pausedAt: { type: 'string', nullable: true },
+        lastError: { type: 'string', nullable: true },
+      },
+    });
+    expect(
+      (schemas?.ResponseRecurringUpcomingDto as { required: string[] })
+        .required,
+    ).toEqual([
+      'ruleId',
+      'name',
+      'type',
+      'amount',
+      'accountId',
+      'categoryId',
+      'dueOn',
+      'daysUntil',
+      'isFixedBill',
+      'remind',
+    ]);
+
+    // #20 dan #21/#22 yang berubah.
+    expect(
+      paths['/api/v1/accounts/{id}']?.delete?.responses['409'],
+    ).toMatchObject(
+      mentions('accountHasTransactions', 'accountHasRecurringRules'),
+    );
+    for (const name of ['ResponseTransactionDto', 'TransactionInputDto']) {
+      expect(schemas?.[name]).toMatchObject({
+        properties: {
+          source: { enum: ['manual', 'adjustment', 'recurring'] },
+        },
+      });
+    }
+    expect(schemas?.TransactionInputDto).toMatchObject({
+      properties: {
+        source: mentions('sourceNotAllowed', 'sourceImmutable'),
+      },
+    });
+
+    // #29 `/me`: `MeDto` = `UserDto` + `pendingTimezone` (nullable).
+    for (const operation of [
+      paths['/api/v1/me']?.get,
+      paths['/api/v1/me']?.patch,
+    ]) {
+      expect(operation?.responses['200']).toMatchObject({
+        content: {
+          'application/json': {
+            schema: { properties: { data: ref('ResponseMeDto') } },
+          },
+        },
+      });
+    }
+    expect(schemas?.ResponseMeDto).toMatchObject({
+      required: expect.arrayContaining(['pendingTimezone']) as unknown,
+      properties: {
+        pendingTimezone: {
+          nullable: true,
+          allOf: [ref('PendingTimezoneDto')],
+        },
+      },
+    });
+    expect(schemas?.PendingTimezoneDto).toMatchObject({
+      required: ['timezone', 'effectiveOn'],
+    });
+  });
+
   it.each([
     ['/api/v1/auth/register', 400],
     ['/api/v1/auth/login', 400],
@@ -342,5 +596,21 @@ describe('AppModule (smoke e2e)', () => {
     expect((filled.body as BudgetBody).data).toMatchObject({
       income: 5_000_000,
     });
+
+    // Modul S3 terdaftar di AppModule: batas harian live, daftar aturan berulang kosong, `pendingTimezone`.
+    const limit = await request(http)
+      .get('/api/v1/daily-limit')
+      .set('Authorization', auth);
+    expect(limit.status).toBe(200);
+    expect((limit.body as DailyLimitBody).data).toMatchObject({
+      source: 'live',
+      flexibleFund: 5_000_000,
+    });
+    const upcoming = await request(http)
+      .get('/api/v1/recurring/upcoming')
+      .set('Authorization', auth);
+    expect(upcoming.status).toBe(200);
+    expect(upcoming.body).toEqual({ data: [] });
+    expect((me.body as MeBody).data.pendingTimezone).toBeNull();
   });
 });

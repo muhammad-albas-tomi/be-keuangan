@@ -27,9 +27,9 @@ src/
     allocations/ # F06 amplop: PUT jatah dan POST pindah di budgets/current/allocations (S2-BE-9, §8.7)
     budgets/     # entitas perencanaan (S2-BE-3, §7.9 s.d. §7.10); GET/PUT /budgets/current (S2-BE-7, §8.5)
     goals/       # entitas Goal (S2-BE-3, §7.11); CRUD target, aturan utama, BR-5, kemajuan (S2-BE-8, §8.8)
-    daily-limit/ # entitas DailySnapshot + enum status (S3-BE-1, §7.12); GET /daily-limit dan snapshot (S3-BE-2)
-    recurring/   # entitas RecurringRule + enum frekuensi/jenis (S3-BE-1, §7.13); CRUD, jadwal, generateDue (S3-BE-3)
-    jobs/        # JobsModule: SchedulerRunner (cron, advisory lock, SCHEDULER_ENABLED) (S3-BE-1, §8.9); langkah job (S3-BE-7)
+    daily-limit/ # entitas DailySnapshot + enum status (S3-BE-1, §7.12); GET /daily-limit dan SnapshotService (S3-BE-2, §8.10)
+    recurring/   # entitas RecurringRule + enum (S3-BE-1, §7.13); CRUD, upcoming, schedule.ts, occurrence.ts, generateDue (S3-BE-3, §8.11)
+    jobs/        # JobsModule: SchedulerRunner (tick 5 menit, 3 langkah), CleanupService (03:00 UTC), advisory-lock.ts (S3-BE-1/7, §8.9)
   shared/
     budget-engine/  # engine batas harian (kanonik, D-07)
 scripts/
@@ -122,7 +122,7 @@ ERROR [ExceptionHandler] Error: Konfigurasi environment tidak valid (lihat .env.
 | `THROTTLE_AUTH_LIMIT` | – | `10` | int ≥ 1; request per jendela per IP (register, login, `DELETE /me`) |
 | `THROTTLE_AUTH_TTL_SECONDS` | – | `60` | int ≥ 1 |
 | `DATABASE_HOST/PORT/USERNAME/PASSWORD/NAME` | – | lihat `.env.example` | `DATABASE_PORT` int |
-| `SCHEDULER_ENABLED` | – | `true` | `true`/`false`; `false` mematikan tick cron worker (§8.9). `SchedulerRunner.run(now)` tetap bisa dipanggil langsung (uji) |
+| `SCHEDULER_ENABLED` | – | `true` | `true`/`false`; `false` mematikan kedua cron worker (tick 5 menit dan pembersihan 03:00 UTC, §8.9). `SchedulerRunner.run(now)`/`CleanupService.run(now)` tetap bisa dipanggil langsung (uji) |
 | `NODE_ENV`, `DSN_SENTRY` | – | – | tidak divalidasi |
 
 Catatan: `src/database/database.ts` (CLI migrasi `pnpm mg`/`pnpm mr`) memakai `ConfigModule.forRoot()` **tanpa** validasi env app, jadi migrasi cukup butuh `DATABASE_*` (tidak menuntut `JWT_ACCESS_SECRET`).
@@ -149,6 +149,7 @@ Filter (`AllExceptionFilter`) dan pipe (`BaseValidationPipe`) global didaftarkan
 - File e2e dijalankan serial (`maxWorkers: 1` di `test/jest-e2e.json`) karena berbagi satu DB.
 - `signAccessToken(user, { expiresIn?, secret? })` (`test/utils/auth.ts`) menandatangani token dengan klaim produksi `{ sub, email }`. Token tidak butuh baris `users` (guard tidak membaca DB).
 - `test/setup-e2e.ts` juga mengunci `AUTH_COOKIE_SECURE=true` (env shell menang atas `.env`): tes mengasersi atribut `Secure` pada cookie refresh, sedangkan `.env` dev lokal boleh `false` untuk HTTP.
+- `test/setup-e2e.ts` memaksa `SCHEDULER_ENABLED=false` (penugasan, bukan `??=`, sehingga shell/`.env` tidak bisa menyalakannya): cron `JobsModule` tidak pernah jalan di e2e, termasuk smoke `AppModule`. Uji worker memanggil `run(now)` langsung (§8.9).
 - `testTypeOrmOptions(config)` diekspor agar tes yang memuat `AppModule` bisa mengganti koneksi DB (lihat §5.8).
 - Tutup app di `afterAll` dengan `await app.close()`.
 
@@ -261,9 +262,9 @@ Target desain: DECISIONS D-18, D-19, D-20, D-12 (`refresh_tokens`), D-25. Fondas
 - **Pemetaan bentrok unik:** di Postgres, 23505 membatalkan transaksi, jadi `QueryFailedError` ditangkap **di luar** transaksi lalu dipetakan lewat `driverError.constraint`: `UQ_users_email` → 409 `emailTaken`, `UQ_users_username` → 409 `usernameTaken`. Constraint lain (mis. bentrok nama kategori saat seed) diteruskan apa adanya sebagai 500, tidak disamarkan sebagai bentrok email/username.
 - **Dua lapis pertahanan:** `AuthService.register` mengecek bentrok lebih dulu (supaya email **dan** username yang sama-sama bentrok dilaporkan bersamaan); pelanggaran unik dari race lolos ke constraint DB dan dipetakan di atas. Dua register serentak dengan email sama → tepat satu 201 dan satu 409 `emailTaken`; transaksi yang kalah rollback, sehingga kategorinya tidak ada.
 - **Kontrak untuk pemanggil lain:** `provision` tidak menormalisasi dan tidak me-hash; pemanggil wajib mengirim `email`/`username` ternormalisasi (CHECK DB menolak yang tidak) dan `passwordHash` argon2id.
-- **Registrasi modul:** `AppModule` mengimpor `AuthCoreModule`, `AuthModule`, `UsersModule`, `AccountsModule`, `CategoriesModule`. Ini registrasi modul terakhir Sprint 1. Sprint 2 G2 (S2-BE-4) menambah `TransactionsModule` dan `BudgetsModule`; G3 (S2-BE-5) menambah `SyncModule`, `GoalsModule`, dan `AllocationsModule`.
+- **Registrasi modul:** `AppModule` mengimpor `AuthCoreModule`, `AuthModule`, `UsersModule`, `AccountsModule`, `CategoriesModule`. Ini registrasi modul terakhir Sprint 1. Sprint 2 G2 (S2-BE-4) menambah `TransactionsModule` dan `BudgetsModule`; G3 (S2-BE-5) menambah `SyncModule`, `GoalsModule`, dan `AllocationsModule`. Sprint 3 (S3-BE-7) menambah `DailyLimitModule`, `RecurringModule`, dan `JobsModule` (cron mati di semua e2e, §4.4).
 - **Uji:** unit `user-provisioning.service.spec.ts`; e2e `test/auth.e2e-spec.ts` (register → 11 kategori milik pengguna itu saja; username bentrok tidak menambah baris user/kategori/token; `seedDefaults` dipaksa gagal → rollback penuh dan 500; dua register serentak) dan `test/app.e2e-spec.ts` (smoke lewat `AppModule` asli).
-- **Smoke `AppModule`:** `typeOrmConfig()` asli memuat entitas/migrasi dari `dist` dan DB dev, sehingga `jest.mock('src/database/database')` menggantinya dengan `testTypeOrmOptions` (DB uji, entitas/migrasi dari `src`). Selebihnya `AppModule`, provider global, dan `configureApp` asli. Tes memeriksa 22 rute terlindungi (Sprint 1 + seluruh rute S2: `budgets/current` dan `allocations`, `goals`, `sync/transactions`, `DELETE /accounts/:id`) → 401 `notAuthenticated` (bukan 404 bila modul tidak terdaftar); dokumen OpenAPI yang dibangun dari `AppModule` yang sama harus memuat tepat 22 operasi bertanda `bearer` itu (rute baru yang lupa didaftarkan, atau tanpa `@ApiBearerAuth`, membuat tes gagal), dan selain itu hanya `/auth/*`, rute `/auth/*` aktif, rute tak dikenal 404, dan alur register → `/me` → 11 kategori → akun → anggaran (`GET` null, `PUT` mengisi P).
+- **Smoke `AppModule`:** `typeOrmConfig()` asli memuat entitas/migrasi dari `dist` dan DB dev, sehingga `jest.mock('src/database/database')` menggantinya dengan `testTypeOrmOptions` (DB uji, entitas/migrasi dari `src`). Selebihnya `AppModule`, provider global, dan `configureApp` asli. Tes memeriksa 28 rute terlindungi (Sprint 1 + seluruh rute S2: `budgets/current` dan `allocations`, `goals`, `sync/transactions`, `DELETE /accounts/:id`; S3 #23–#28: `daily-limit`, `recurring`, `recurring/upcoming`, `recurring/:id`) → 401 `notAuthenticated` (bukan 404 bila modul tidak terdaftar); dokumen OpenAPI yang dibangun dari `AppModule` yang sama harus memuat tepat 28 operasi bertanda `bearer` itu (rute baru yang lupa didaftarkan, atau tanpa `@ApiBearerAuth`, membuat tes gagal), dan selain itu hanya `/auth/*`, rute `/auth/*` aktif, rute tak dikenal 404, dan alur register → `/me` → 11 kategori → akun → anggaran (`GET` null, `PUT` mengisi P) → `GET /daily-limit` (`live`) dan `GET /recurring/upcoming` (kosong); bentuk OpenAPI S3 diperiksa terpisah (§9.2).
 
 ### 5.9 Hapus akun `DELETE /me` (F01-5, D-20, D-25, S1-BE-9)
 `MeController.deleteMe` → `UsersService.deleteAccount(userId, password)`. `UsersModule` mengimpor `AuthModule` untuk `PasswordService`, `SessionService.clear`, dan opsi throttler `AuthThrottle()`.
@@ -383,6 +384,7 @@ Migrasi `src/database/migrations/1797835471277-CreateRefreshTokens.ts`. Entitas 
 | `userAgent` | varchar(255) null | header `User-Agent` (dipotong 255) untuk audit sesi |
 
 - **Pengecualian D-15:** `refresh_tokens` tidak memakai `UserScopedService`. Pencarian saat refresh/logout berdasarkan `tokenHash` dari cookie (pengguna belum diketahui); kepemilikan berasal dari baris token itu sendiri. Tabel ini tidak diekspos lewat endpoint CRUD.
+- **Pembersihan (S3-BE-7, D-46):** baris dengan `expiresAt < now − 7 hari` dihapus harian oleh `CleanupService` (§8.9); token dicabut yang belum kedaluwarsa tetap disimpan untuk deteksi reuse.
 
 ### 7.3 `categories` (F06, D-11, D-13, D-15, D-23, S1-BE-5)
 Modul `src/modules/categories/` (generator `pnpm lzn:module`, lalu langkah manual CLAUDE.md). Endpoint: §8.3.
@@ -441,7 +443,7 @@ Seluruh FK `userId → users(id)` di bawah ini `ON DELETE CASCADE` (diverifikasi
 | `recurring_rules` | 3 | `userId` (`accountId` → `accounts`, `categoryId` → `categories` = `NO ACTION`, D-41) | `ON DELETE CASCADE` | ya |
 | `notification_settings`, push subscription (rencana S4) | 4 | `userId` | **wajib** `ON DELETE CASCADE` | wajib ya |
 
-**Sprint 3.** `daily_snapshots` dan `recurring_rules` terdaftar di `OWNED_TABLES` (`test/account-deletion.e2e-spec.ts`, tes katalog FK cascade). Cascade baris keduanya, termasuk transaksi `source = 'recurring'` dan aturan yang merujuk akun/kategori `NO ACTION`, dibuktikan `test/sprint3-schema.e2e-spec.ts`; penyemaian lewat `DELETE /me` di `account-deletion` menyusul (S3-BE-8).
+**Sprint 3.** `daily_snapshots` dan `recurring_rules` terdaftar di `OWNED_TABLES` (`test/account-deletion.e2e-spec.ts`, tes katalog FK cascade). Sejak S3-BE-8 setiap pengguna di tes itu juga disemai dua snapshot, dua aturan berulang (pengeluaran aktif yang merujuk akun dan kategori pengguna, pemasukan dijeda) dan satu transaksi `source = 'recurring'` (`SEEDED`: `transactions` 6, `daily_snapshots` 2, `recurring_rules` 2); `DELETE /me` menghapus semuanya dalam satu `DELETE FROM users` walau FK aturan ke akun/kategori `NO ACTION`, dan baris pengguna lain tidak berubah. Cascade di tingkat skema juga dibuktikan `test/sprint3-schema.e2e-spec.ts`.
 
 **Bukti cascade tabel transaksi (B5, D-30).** FK `transactions → accounts/categories` sengaja `NO ACTION`: akun/kategori yang masih dirujuk tidak bisa dihapus (23503, dasar 409 `accountHasTransactions`), tetapi `DELETE FROM users` meng-cascade ke akun, kategori, transaksi, dan receipt sekaligus tanpa gagal. `test/account-deletion.e2e-spec.ts` menyemai setiap pengguna dengan dua akun, pengeluaran, pemasukan, transfer, penyesuaian, tombstone, dan tiga receipt; menegaskan hapus akun langsung gagal 23503, lalu `DELETE /me` menghasilkan 0 baris di semua tabel (termasuk `transactions` dan `sync_receipts`) dan baris pengguna lain tidak berubah. Tabel perencanaan (`budgets`, `budget_fixed_items`, `category_allocations`, `goals`) ikut dibuktikan di tes yang sama (S2-BE-10; cek cascade yang semula di `test/planning-schema.e2e-spec.ts` dipindahkan ke sini): setiap pengguna disemai satu anggaran dengan satu tagihan tetap (kategori `fixed`) dan satu jatah (kategori `flexible`) serta dua target (utama dan batas belanja yang diarsip), semuanya merujuk kategori bawaan dengan FK `NO ACTION`. Tes memeriksa hitungan **per tabel** (`OWNED_TABLES`: 12 tabel sejak S3) sebelum dan sesudah `DELETE /me`, termasuk pengguna lain yang utuh, serta satu tes katalog: setiap tabel `public` (selain `migrations`) harus terdaftar di `OWNED_TABLES`, dan tiap tabel selain `users` harus punya tepat satu FK `userId → users` berstatus `ON DELETE CASCADE` (`pg_constraint.confdeltype = c`). Tabel baru yang lupa didaftarkan atau ber-FK non-cascade membuat tes gagal
 
@@ -497,7 +499,7 @@ Entitas `SyncReceipt` (`src/modules/sync/entities/sync-receipt.entity.ts`) `exte
 | `status` | varchar(16) | CHECK `CHK_sync_receipts_status`: `created`/`updated`/`deleted`/`duplicate`/`conflict`/`rejected` (`SYNC_STATUSES`) |
 | `errors` | jsonb null | `{ code, detail, attr, meta? }[]` untuk operasi `rejected` |
 
-Pembersihan baris lama: Sprint 3 (cron).
+Pembersihan: baris dengan `createdAt < now − 90 hari` dihapus harian oleh `CleanupService` (S3-BE-7, D-46, §8.9). Operasi yang dikirim ulang setelah receipt-nya terhapus diproses ulang oleh writer (create → `conflict` + baris server), bukan `duplicate`.
 
 ### 7.9 `budgets` (D-08, D-12, K-5, K-6, S2-BE-3)
 Migrasi `src/database/migrations/1797843548122-CreatePlanning.ts` (bergantung hanya pada `users` dan `categories`). Semua tabel perencanaan menurunkan `UserOwnedEntity` (`userId` NOT NULL, indeks, FK `ON DELETE CASCADE` ke `users`, D-15/D-20), sehingga `DELETE FROM users` menghapus semuanya.
@@ -568,12 +570,13 @@ Di-generate `pnpm mg`, lalu dirapikan. Tambahan manual: indeks parsial §7.13 da
 ## 8. Modul fitur
 Semua modul fitur G2 terdaftar di `AppModule` (§5.8); e2e masing-masing memakai `createTestApp({ imports: [XModule] })` (`UsersModule` sudah membawa `AuthModule` dan `CategoriesModule`). Semua rute memakai `@UseGuards(JwtAuthGuard)` dan `@CurrentUser('id')`; `userId` tidak pernah diambil dari body.
 
-### 8.1 Profil dan akun `GET/PATCH/DELETE /me` (F01-4, F01-5, D-06, D-25, S1-BE-7, S1-BE-9)
+### 8.1 Profil dan akun `GET/PATCH/DELETE /me` (F01-4, F01-5, D-06, D-25, D-40, S1-BE-7, S1-BE-9, S3-BE-5)
 Modul `src/modules/users/` (`UsersModule`; mengekspor `UsersService` dan `UsersRepository`; mengimpor `AuthModule`).
 
 - **`MeController`** (`@Controller('me')`, `JwtAuthGuard` di level controller): tanpa `:id`, `userId` hanya dari `@CurrentUser('id')`.
-  - `GET /me` → 200 `{ data: UserDto }` (`ResponseUserDto`, `excludeExtraneousValues`; `passwordHash` tidak pernah keluar).
-  - `PATCH /me` body `UpdateUserDto` `{ name?, username?, timezone?, periodStartDay? }` → 200 `{ data: UserDto }`.
+  - `GET /me` → 200 `{ data: MeDto }` (`ResponseMeDto` = `ResponseUserDto` + `pendingTimezone`, `excludeExtraneousValues`; `passwordHash` tidak pernah keluar).
+  - `PATCH /me` body `UpdateUserDto` `{ name?, username?, timezone?, periodStartDay? }` → 200 `{ data: MeDto }`.
+  - `pendingTimezone: { timezone, effectiveOn } | null` (`PendingTimezoneDto`) dirakit `@Transform` dari `users.pendingTimezone` + `pendingTimezoneEffectiveOn`. Sesi auth (`AuthSessionDto.user`: login/register/refresh) tetap `ResponseUserDto` **tanpa** `pendingTimezone` (D-49); FE membacanya dari `GET /me`.
   - `DELETE /me` body `{ password }` → 204, hapus akun permanen (konfirmasi sandi, throttle): lihat §5.9.
 - **Validasi `UpdateUserDto`** (kode error = constraint pertama per field):
 
@@ -590,9 +593,25 @@ Modul `src/modules/users/` (`UsersModule`; mengekspor `UsersService` dan `UsersR
   - `findProfileOrFail(userId)`: user tidak ada (token masih berlaku setelah akun dihapus, D-20) → **401 `tokenInvalid`**, bukan 404, supaya klien jatuh ke alur refresh → keluar.
   - `updateProfile(userId, dto)`: hanya field yang nilainya **berbeda** dari DB yang ditulis (`UPDATE … SET <changes>, updatedBy = userId`), lalu dibaca ulang. Tidak ada perubahan (termasuk mengirim username sendiri dalam kapitalisasi apa pun) → tanpa `UPDATE`, `updatedAt` tetap, 200.
   - Username bentrok dengan pengguna lain → 409 `{ code: 'usernameTaken', attr: 'username' }`. Ditegakkan oleh `UQ_users_username` (23505 + `constraint`), bukan cek awal, jadi aman terhadap race; case-insensitive karena username tersimpan lowercase.
-- **D-06 "ganti zona waktu berlaku besok"** belum diterapkan di S1 (belum ada snapshot); S1 hanya menyimpan nilai. Perubahan `periodStartDay` di tengah periode: A-6 (S2).
+- **Ganti zona waktu berlaku besok (D-06, D-40, kontrak S3 §5).** `PATCH /me { timezone }` tidak lagi menulis `users.timezone`. `updateProfile(userId, dto, now = new Date())`:
 
-### 8.2 Akun / dompet (F04, S1-BE-6, S2-BE-6)
+  | `timezone` yang dikirim | Efek |
+  | --- | --- |
+  | sama dengan `timezone` efektif | pending dihapus (kedua kolom `NULL`); tanpa pending → tanpa `UPDATE` |
+  | sama dengan `pendingTimezone` yang ada | tidak berubah, `effectiveOn` awal dipertahankan (tanpa `UPDATE`) |
+  | zona lain | pending baru menimpa yang lama; `pendingTimezoneEffectiveOn` = besok menurut zona **efektif** pada `now` |
+  | bukan IANA | 400 `isTimeZone` seperti sebelumnya |
+
+  "Besok" = `toLocalDate(now, zona efektif)` + 1 hari kalender (aritmetika UTC atas label tanggal, bebas DST). `timezone` di respons tetap zona efektif; field lain di body yang sama langsung ditulis (A-6 S2). Pembaca `users.timezone` lain (serialisasi `occurredAt`, validasi `occurredOn` writer, periode anggaran, batas harian) tetap memakai zona efektif selama pending.
+- **Penerapan oleh worker: `UsersService.applyPendingTimezones(now) → { applied, failed }`** (langkah 1 tick, §8.9).
+  - Syarat: tanggal lokal `now` di zona lama **dan** zona baru sama-sama ≥ `effectiveOn`, sehingga tanggal lokal pengguna tidak pernah mundur. Contoh `effectiveOn` 2027-01-02: Jakarta → New York dan New York → Jakarta sama-sama berlaku pada 2027-01-02T05:00Z.
+  - Kandidat: `pendingTimezone IS NOT NULL AND pendingTimezoneEffectiveOn <= tanggal UTC now + 1`, keyset per `id` (`PENDING_TIMEZONE_PAGE_SIZE` = 100). Saringan aman karena tanggal lokal zona mana pun ≤ tanggal UTC + 1. Kandidat yang belum memenuhi syarat dilewati tanpa transaksi.
+  - Per pengguna satu transaksi: `lockUserWrites` (berurutan dengan writer yang membaca `users.timezone`), lalu `UPDATE … SET timezone = "pendingTimezone", pending = NULL` bersyarat pada nilai yang dievaluasi. `PATCH /me` serentak yang mengganti/menghapus pending → 0 baris (dievaluasi ulang tick berikutnya).
+  - Kegagalan satu pengguna → `Logger.error` dengan id, `failed += 1`, pengguna lain tetap diproses. Idempoten; tidak menyentuh `daily_snapshots` (F07-5). Selisih zona > 24 jam boleh melewati satu label tanggal tanpa snapshot (kontrak §5).
+- Perubahan `periodStartDay` di tengah periode: A-6 (S2).
+- **Uji (S3):** `test/pending-timezone.e2e-spec.ts` (set/ganti/kirim ulang/hapus pending, 400, gabungan field, `occurredAt` sinkron sebelum dan sesudah diterapkan, dua arah Jakarta ↔ New York dengan `now` disuntik, idempoten, kegagalan per pengguna, > 100 kandidat, snapshot tidak tersentuh), `test/me.e2e-spec.ts`, `users.service.spec.ts` (`effectiveOn` per zona, pergantian tahun, kabisat).
+
+### 8.2 Akun / dompet (F04, S1-BE-6, S2-BE-6, S3-BE-6)
 `AccountsModule` (`src/modules/accounts/`) mengekspor `AccountsService`. Model data: §7.4.
 
 | Rute | Catatan |
@@ -626,13 +645,16 @@ balance = openingBalance + Σ income − Σ expense − Σ transfer(asal) + Σ t
 1. `lockUserWrites(manager, userId)` (advisory lock per pengguna, sama dengan penulis transaksi/sinkron) supaya DELETE tidak menyalip batch sinkron pengguna yang sama.
 2. Akun harus ada, milik `userId`, `deletedAt IS NULL`; selain itu 404.
 3. `EXISTS` pada `transactions` (`accountId = id OR toAccountId = id`, semua baris termasuk tombstone) → 409 `accountHasTransactions`.
-4. `DELETE FROM accounts WHERE id AND userId`.
+4. `EXISTS` pada `recurring_rules` (`userId`, `accountId = id`; aktif maupun dijeda) → 409 `accountHasRecurringRules` (`attr: id`, S3-BE-6). Jalan keluar: hapus aturannya (`DELETE /recurring/:id`) atau arsipkan akun.
+5. `DELETE FROM accounts WHERE id AND userId`.
 
-Penulis yang tidak mengambil kunci (atau transaksi yang belum commit) tetap tertahan FK `NO ACTION`: `QueryFailedError` 23503 dipetakan **per nama constraint** (`FK_transactions_accountId`, `FK_transactions_toAccountId`) ke 409 `accountHasTransactions` yang sama. 23503 dengan constraint lain (mis. `FK_transactions_categoryId`) diteruskan apa adanya (filter global hanya memetakan FK `userId`). Dibuktikan e2e: insert transaksi yang belum commit menahan DELETE; setelah commit hasilnya 409.
+Urutan cek: transaksi dulu. Akun bertransaksi tidak bisa dihapus sama sekali (jalan keluarnya arsip), jadi kode itu yang paling berguna bila keduanya berlaku; aturan berulang masih bisa dihapus pengguna.
 
-Kontrak (§3.3 #20): bentuk `AccountDto` tidak berubah; `balance` kini mengikuti F04-4. `DELETE /accounts/:id`: 204 / 404 `notFound` / 409 `accountHasTransactions` (`attr: "id"`, `type: "conflictError"`).
+Penulis yang tidak mengambil kunci (atau transaksi yang belum commit) tetap tertahan FK `NO ACTION`: `QueryFailedError` 23503 dipetakan **per nama constraint** (`CONFLICT_BY_FOREIGN_KEY`): `FK_transactions_accountId`, `FK_transactions_toAccountId` → 409 `accountHasTransactions`; `FK_recurring_rules_accountId` (`RECURRING_RULES_ACCOUNT_FK`) → 409 `accountHasRecurringRules`. 23503 dengan constraint lain (mis. `FK_transactions_categoryId`) diteruskan apa adanya (filter global hanya memetakan FK `userId`). Dibuktikan e2e untuk kedua tabel: insert yang belum commit menahan DELETE; setelah commit hasilnya 409.
 
-E2E: `test/accounts.e2e-spec.ts` (saldo, DELETE, IDOR, balapan FK). Unit: `accounts.service.spec.ts` (agregat satu kali per halaman, rentang safe integer, urutan kunci → cek → hapus, pemetaan 23503 per constraint).
+Kontrak (§3.3 #20, S3 §3): bentuk `AccountDto` tidak berubah; `balance` kini mengikuti F04-4. `DELETE /accounts/:id`: 204 / 404 `notFound` / 409 `accountHasTransactions` atau `accountHasRecurringRules` (`attr: "id"`, `type: "conflictError"`); `@ApiConflictResponse` memuat kedua kode.
+
+E2E: `test/accounts.e2e-spec.ts` (saldo, DELETE, IDOR, balapan FK; S3 "aturan berulang": aktif, dijeda, pemasukan → 409, akun lain → 204, setelah aturan dihapus → 204, transaksi + aturan → `accountHasTransactions`, balapan insert aturan vs DELETE → 409). Unit: `accounts.service.spec.ts` (agregat satu kali per halaman, rentang safe integer, urutan kunci → cek → hapus, pemetaan 23503 per constraint).
 
 ### 8.3 Kategori (F06, S1-BE-5)
 `CategoriesModule` (`src/modules/categories/`). Model data: §7.3.
@@ -651,18 +673,26 @@ E2E: `test/accounts.e2e-spec.ts` (saldo, DELETE, IDOR, balapan FK). Unit: `accou
 - Validasi Σ jatah ≤ F belum ada (S2).
 - **Uji:** `src/modules/categories/categories.service.spec.ts` (seed D-23, pemetaan 409), `test/categories.e2e-spec.ts` (IDOR GET/PATCH → 404, `userId` di body → 400, arsip/buka arsip idempoten, filter `status`/`kind`, 409 beda kapitalisasi, validasi, paginasi).
 
-### 8.4 Transaksi inti: `TransactionWriter` dan `flexibleSpent` (F05-5, F05-6, F04-3, F06-2, D-09, D-10, D-15, D-17, D-27, S2-BE-4)
+### 8.4 Transaksi inti: `TransactionWriter` dan `flexibleSpent` (F05-5, F05-6, F04-3, F06-2, F08-2, D-09, D-10, D-15, D-17, D-27, D-48, S2-BE-4, S3-BE-4)
 `TransactionsModule` (`src/modules/transactions/`) **tanpa controller**: semua tulis transaksi lewat `POST /sync/transactions` (K-11, D-36; dipasang S2-BE-5). Mengekspor `TransactionWriter` dan `TransactionsService`. Model data: §7.7.
 
-**`TransactionWriter.apply(manager, userId, operation) → { status, transaction, errors }`** (`transaction-writer.service.ts`)
-- **Kontrak pemanggil:** sudah di dalam transaksi DB dan memegang `lockUserWrites(manager, userId)` (§3.4). Kunci itu yang membuat cek-lalu-tulis bebas balapan per pengguna dan urutan commit = urutan `syncSeq`. Writer tidak mengurus `sync_receipts` ataupun `duplicate` (itu lapisan S2-BE-5).
+**`TransactionWriter.apply(manager, userId, operation, options?) → { status, transaction, errors }`** (`transaction-writer.service.ts`)
+
+| Pemanggil | Tanda tangan | `status` |
+| --- | --- | --- |
+| Sinkron (`SyncService`) | `apply(manager, userId, operation)` → `TransactionWriteResult` | `created`/`updated`/`deleted`/`conflict`/`rejected` |
+| Worker transaksi berulang (§8.11) | `apply(manager, userId, operation, { origin: 'system' })` → `SystemWriteResult` | sama, ditambah `duplicate` |
+
+- `origin` (`WriteOrigin = 'sync' | 'system'`, default `'sync'`) adalah argumen kode, **tidak pernah dibaca dari payload**: `SyncService` tidak meneruskannya; `origin` di amplop operasi diabaikan, di `data` → `whitelistValidation`. Semua aturan lain (amplop, DTO, kombinasi tipe, `occurredOn` ≤ hari ini + 1, kepemilikan akun/kategori) identik di kedua jalur (D-48).
+- **Kontrak pemanggil (kedua jalur):** sudah di dalam transaksi DB dan memegang `lockUserWrites(manager, userId)` (§3.4). Kunci itu yang membuat cek-lalu-tulis bebas balapan per pengguna dan urutan commit = urutan `syncSeq`. Writer tidak mengurus `sync_receipts`; `duplicate` sinkron tetap dari receipt (S2-BE-5), `duplicate` writer hanya untuk `origin: 'system'` (tabel di bawah).
 - `operation` bertipe `unknown` (JSON mentah dari body sinkron; tipe kontrak: `SyncOperation` di `interfaces/sync-operation.interface.ts`). Operasi yang salah **tidak pernah melempar**, hasilnya `rejected` + `errors[{code, detail, attr}]` (bukan 400). Pengecualian satu-satunya: pengguna sudah tidak ada (token akun terhapus, D-20) → 401 `tokenInvalid`; galat DB tak terduga diteruskan.
 - `status` ∈ `created`, `updated`, `deleted`, `conflict`, `rejected`. `transaction` = baris server terkini termasuk tombstone, atau `null` bila tidak ada baris milik pengguna ini. `rejected` karena `data` tidak valid pada update mengembalikan baris server yang ada; `idConflict`, `notFound`, dan penolakan create tidak mengembalikan baris.
 
 | Operasi | Kondisi | Hasil |
 | --- | --- | --- |
 | Create (`baseVersion: null`) | `id` belum ada | `INSERT` dengan `version = 1`, `syncSeq = nextval(...)`, `clientId` = clientId operasi → `created` |
-| | `id` milik pengguna ini | `conflict` + baris server (tidak menimpa), sebelum `data` divalidasi |
+| | `id` milik pengguna ini, `origin: 'system'` dan `clientId` sama | `duplicate` + baris server tanpa tulis (proses ulang kemunculan yang sama, kontrak S3 §3.1), juga untuk tombstone: transaksi berulang yang sudah dihapus pengguna **tidak dibuat ulang** |
+| | `id` milik pengguna ini, selain itu | `conflict` + baris server (tidak menimpa), sebelum `data` divalidasi |
 | | `id` milik pengguna lain | `rejected` `idConflict` (`attr: id`), tanpa baris |
 | | `clientId` sudah dipakai transaksi lain | `rejected` `idConflict` (`attr: clientId`) |
 | Update (`baseVersion` int ≥ 1) | baris tidak ada **atau milik pengguna lain** | `rejected` `notFound` (keduanya identik, tanpa bocor) |
@@ -673,13 +703,17 @@ E2E: `test/accounts.e2e-spec.ts` (saldo, DELETE, IDOR, balapan FK). Unit: `accou
 | | sudah tombstone | `deleted` idempoten (tanpa menaikkan `version`/`syncSeq`) |
 | | tidak ada / milik pengguna lain | `rejected` `notFound` |
 
-Urutan pemeriksaan (`validation.ts`, `transaction-rules.ts`): (1) amplop operasi (`clientId`/`id` UUID, `baseVersion` int ≥ 1 atau null, tepat satu dari `data` atau `deleted: true`; kode `isUuid`, `isInt`, `min`, `equals`, `isObject`, dan `operationInvalid`); (2) keberadaan/kepemilikan baris dan versi (tabel di atas); (3) `data` lewat `TransactionInputDto` dengan `validate()` per operasi (`whitelist` + `forbidNonWhitelisted`, satu error per field = constraint pertama), field wajib hadir (`toAccountId`, `categoryId`, `note` boleh `null`), `note` di-trim dan `''` → `null`; (4) kombinasi tipe dan `occurredOn`; (5) kepemilikan akun/kategori. Tahap 4 mengumpulkan semua error sebelum menolak.
+Urutan pemeriksaan (`validation.ts`, `transaction-rules.ts`): (1) amplop operasi (`clientId`/`id` UUID, `baseVersion` int ≥ 1 atau null, tepat satu dari `data` atau `deleted: true`; kode `isUuid`, `isInt`, `min`, `equals`, `isObject`, dan `operationInvalid`); (2) keberadaan/kepemilikan baris dan versi (tabel di atas); (3) `data` lewat `TransactionInputDto` dengan `validate()` per operasi (`whitelist` + `forbidNonWhitelisted`, satu error per field = constraint pertama), field wajib hadir (`toAccountId`, `categoryId`, `note` boleh `null`), `note` di-trim dan `''` → `null`; (4) aturan sumber, kombinasi tipe, dan `occurredOn`; (5) kepemilikan akun/kategori. Tahap 4 mengumpulkan semua error sebelum menolak.
+
+Aturan sumber (`validateSource`, kontrak S3 §4): create `source: 'recurring'` dengan `origin` ≠ `system` → `sourceNotAllowed`; update dengan `data.source` ≠ `source` baris server → `sourceImmutable` (kedua jalur; baris `recurring` boleh diubah selama `source` tetap `recurring`); hapus tidak memeriksa sumber.
 
 | Kode | Kapan |
 | --- | --- |
-| `categoryRequired` | pengeluaran manual tanpa kategori |
-| `categoryNotAllowed` | pemasukan atau transfer dengan kategori |
-| `transferInvalid` | transfer tanpa `toAccountId` atau `toAccountId = accountId`; `toAccountId` pada non-transfer |
+| `sourceNotAllowed` (`attr: source`) | create `source = recurring` dari sinkron (S3) |
+| `sourceImmutable` (`attr: source`) | update yang mengganti `source` (mis. manual ↔ recurring, adjustment → recurring, manual → adjustment) (S3) |
+| `categoryRequired` | pengeluaran `manual` atau `recurring` tanpa kategori |
+| `categoryNotAllowed` | pemasukan (termasuk `recurring`) atau transfer dengan kategori |
+| `transferInvalid` | transfer tanpa `toAccountId` atau `toAccountId = accountId`; `toAccountId` pada non-transfer; `source = recurring` bertipe transfer (S3, K-S3-4a; analog `adjustmentInvalid` `attr: type`) |
 | `adjustmentInvalid` | `source = adjustment` bertipe transfer, atau dengan kategori/`toAccountId` |
 | `occurredOnInFuture` | `occurredOn` > hari ini pengguna + 1. "Hari ini" = `toLocalDate({ instant: now, timeZone: users.timezone })` (engine, D-06), jadi satu query `users` per create/update |
 | `accountNotFound` / `categoryNotFound` | `accountId`/`toAccountId`/`categoryId` bukan milik pengguna (query `id + userId`, sama untuk "tidak ada" dan "milik orang lain"). Akun/kategori yang diarsip **diterima** (A-16) |
@@ -692,13 +726,13 @@ Validasi kombinasi mencerminkan CHECK di §7.7, jadi pelanggaran selalu menjadi 
 - 23505 pada create (balapan `id` antarpengguna, yang tidak berbagi kunci, atau `clientId` ganda) → baris dibaca ulang: milik pengguna lain/tidak ada → `idConflict`, milik sendiri → `conflict`.
 
 **`TransactionsService.flexibleSpent(userId, { periodStart, today }, manager?) → { spentBeforeToday, spentToday }`** (`transactions.service.ts`, F06-2, BR-2)
-- Satu query `SUM … FILTER` atas `transactions JOIN categories`. Dihitung: `type = 'expense' AND source <> 'adjustment' AND deletedAt IS NULL AND categories.kind = 'flexible'`. `kind` yang **berlaku sekarang** dipakai untuk seluruh periode (A-17). Pemasukan, transfer, penyesuaian, kategori tetap, tombstone, dan pengguna lain tidak masuk.
+- Satu query `SUM … FILTER` atas `transactions JOIN categories`. Dihitung: `type = 'expense' AND source <> 'adjustment' AND deletedAt IS NULL AND categories.kind = 'flexible'`. `kind` yang **berlaku sekarang** dipakai untuk seluruh periode (A-17). Pemasukan, transfer, penyesuaian, kategori tetap, tombstone, dan pengguna lain tidak masuk. `source <> 'adjustment'` berarti `manual` **dan `recurring`** ikut (BR-2, kontrak S3 §4): pengeluaran berulang berkategori fleksibel menambah U, yang berkategori tetap (tagihan) tidak.
 - `spentBeforeToday` (U_prev) = `occurredOn ∈ [periodStart, today − 1]`; `spentToday` (s) = `occurredOn = today`. Transaksi bertanggal setelah `today` (toleransi `+1`, A-22) belum dihitung; `today < periodStart` → keduanya 0. Hasil `SUM(bigint)` (numeric) dikonversi lewat `bigintTransformer.from` (menolak non-safe integer).
 - `manager` opsional supaya pemanggil di dalam transaksi DB membaca keadaan yang sama.
 
 **`ResponseTransactionDto`** (`dto/response-transaction.dto.ts`, `plainToInstance(..., { excludeExtraneousValues: true })`) = `TransactionDto` kontrak §3.2. Berbeda dengan entitas (`deletedAt` `@Exclude`), DTO ini menyertakan `deletedAt` karena tombstone harus sampai ke klien.
 
-**Uji:** unit `transaction-rules.spec.ts` (batas `occurredOn`, pemetaan 23503/23505 per constraint) dan `validation.spec.ts` (amplop, `note`, `occurredAt` ber-offset); e2e `test/transactions-writer.e2e-spec.ts` (setiap status, `version`/`syncSeq` naik, hapus menang, IDOR akun/kategori/`toAccountId`/`id`, `occurredOn` hari ini + 1 vs + 2 per zona waktu, kombinasi tipe, savepoint 23505/23503 dengan transaksi pemanggil tetap berjalan, `flexibleSpent` untuk kategori fleksibel/tetap/penyesuaian/transfer/income/tombstone/pengguna lain dan SUM di atas int32).
+**Uji:** unit `transaction-rules.spec.ts` (batas `occurredOn`, pemetaan 23503/23505 per constraint; S3: `validateSource` per origin dan pasangan sumber, `validateShape` untuk `recurring`) dan `validation.spec.ts` (amplop, `note`, `occurredAt` ber-offset); e2e `test/transactions-writer.e2e-spec.ts` (setiap status, `version`/`syncSeq` naik, hapus menang, IDOR akun/kategori/`toAccountId`/`id`, `occurredOn` hari ini + 1 vs + 2 per zona waktu, kombinasi tipe, savepoint 23505/23503 dengan transaksi pemanggil tetap berjalan, `flexibleSpent` untuk kategori fleksibel/tetap/penyesuaian/transfer/income/tombstone/pengguna lain dan SUM di atas int32; S3: `sourceNotAllowed`, `sourceImmutable` dengan baris/`version`/`syncSeq` tetap, update/hapus baris `recurring`, jalur internal `created`/`duplicate` termasuk setelah dihapus, `clientId` beda → `conflict`, penolakan bentuk/`occurredOnInFuture`/IDOR di jalur internal, `flexibleSpent` dengan `recurring`). `test/sync.e2e-spec.ts` (S3): create `recurring` ditolak juga bila `origin` diselundupkan, transaksi jalur internal muncul di pull dengan `source: 'recurring'`, update/hapus baris `recurring` lewat HTTP.
 
 ### 8.5 Anggaran `GET/PUT /budgets/current` (F02, D-03, D-04, D-08, D-11, D-31, D-32, S2-BE-7)
 `BudgetsModule` (`src/modules/budgets/`, didaftarkan di `AppModule` oleh S2-BE-4). Modul tidak mengimpor `GoalsModule`: target utama dibaca langsung dari entitas `Goal`. Query berjalan lewat `EntityManager` (bukan repository modul), supaya BE-8/BE-9 memakai transaksi yang sama. Model data: §7.9, §7.10.
@@ -746,6 +780,8 @@ Validasi kombinasi mencerminkan CHECK di §7.7, jadi pelanggaran selalu menjadi 
 2. Cek `sync_receipts(userId, clientId)`. Ada → `replay` (di bawah), writer tidak dipanggil.
 3. `TransactionWriter.apply` → status + baris + errors.
 4. Simpan receipt `{userId, clientId, transactionId, status, errors}` (hasil **awal**). Hanya bila `clientId` berupa UUID; operasi tanpa `clientId` valid tetap `rejected` tanpa receipt.
+
+Writer dipanggil tanpa opsi (`origin: 'sync'`), sehingga create `recurring` ditolak `sourceNotAllowed` dan receipt menyimpan penolakan itu seperti `rejected` lain (S3-BE-4).
 
 Mengapa kunci sebelum cek receipt: dua push serentak yang membawa `clientId` sama (klien mencoba ulang saat balasan pertama belum sampai) tidak bisa sama-sama lolos cek; yang kedua menunggu, lalu melihat receipt → `duplicate`. Tanpa itu keduanya jalan ke writer dan yang kalah mendapat `conflict` palsu. Tidak ada `INSERT … ON CONFLICT` untuk receipt: unik `(userId, clientId)` hanya jaring pengaman, kunci yang menjamin.
 
@@ -833,13 +869,128 @@ Setiap tulis berjalan dalam satu `dataSource.transaction`: (1) `lockUserWrites(m
 ### Uji
 `test/goals.e2e-spec.ts` (69 kasus; `goalUnrealistic` `meta.maxRealistic` = `BudgetDto.maxRealistic` termasuk P − T negatif → 0, error lain tanpa `meta`; jam `Date` dibekukan 2027-03-15 12:00 WIB, anggaran lewat rute `/budgets/current` dari `BudgetsModule` yang ikut ter-impor) dan `src/modules/goals/goal-progress.spec.ts` (kemajuan, `estimateSavingsDate`).
 
-### 8.9 Worker terjadwal `JobsModule` (K-S3-1a, D-38, S3-BE-1)
-Modul `src/modules/jobs/` (`JobsModule` mengimpor `ScheduleModule.forRoot()`). Didaftarkan di `AppModule` oleh S3-BE-7.
-- `SchedulerRunner.tick()`: `@Cron('*/5 * * * *', { timeZone: 'UTC' })`. Bila `SCHEDULER_ENABLED` `false` langsung selesai (tanpa koneksi DB). Selain itu memanggil `run(new Date())`; error dicatat `Logger` dan tidak dilempar dari cron.
-- `SchedulerRunner.run(now: Date): Promise<boolean>`: mengambil koneksi khusus (`dataSource.createQueryRunner()`), `SELECT pg_try_advisory_lock(hashtextextended('batas-harian:scheduler', 0))` (`SCHEDULER_LOCK_KEY`). Tidak mendapat kunci → `false` tanpa menjalankan apa pun (instance/tick lain sedang berjalan). Mendapat kunci → menjalankan langkah `SCHEDULER_STEPS` berurutan dengan `now` yang sama, lalu `pg_advisory_unlock` di `finally` pada koneksi yang sama dan koneksi dilepas → `true`. Langkah yang melempar menghentikan sisa langkah tick itu; error diteruskan ke pemanggil setelah kunci dilepas.
-- Kunci sesi (bukan `xact`) karena tick tidak membungkus langkah dalam satu transaksi DB; tiap langkah memakai transaksinya sendiri (mis. `lockUserWrites` per pengguna, §3.4). Kunci sesi lepas otomatis bila koneksi putus.
-- Titik ekstensi: provider `SCHEDULER_STEPS` (`readonly SchedulerStep[]`, `{ name, run(now) }`, `src/modules/jobs/interfaces/`); S3-BE-1 mengisinya `[]`. S3-BE-7 mengisi urutan kontrak S3 §7 (zona waktu tertunda → transaksi berulang → snapshot harian) dan pembersihan harian 03:00 UTC. Setiap langkah wajib idempoten dan memakai `now` yang disuntik, bukan jam sistem.
-- Uji: `src/modules/jobs/scheduler-runner.service.spec.ts` (flag mati → tanpa koneksi/langkah; kunci tidak didapat → tanpa langkah dan tanpa unlock; langkah gagal → kunci dan koneksi tetap dilepas; `now` disuntik ke semua langkah). Uji e2e job (S3-BE-7) memanggil `run(now)` langsung dengan `now` disuntik, tanpa cron.
+### 8.9 Worker terjadwal `JobsModule` (F07-3, F08-2, D-06, K-S3-1a, D-38, D-45, D-46, S3-BE-1, S3-BE-7)
+Modul `src/modules/jobs/` (`JobsModule`: `ScheduleModule.forRoot()`, mengimpor `UsersModule`, `RecurringModule`, `DailyLimitModule`), didaftarkan di `AppModule` oleh S3-BE-7. Dua pekerjaan cron di dalam proses API, keduanya mematuhi `SCHEDULER_ENABLED`:
+
+| Pekerjaan | Cron (UTC) | Kunci advisory | Isi |
+| --- | --- | --- | --- |
+| `SchedulerRunner.tick` | `*/5 * * * *` (`SCHEDULER_TICK_CRON`) | `batas-harian:scheduler` (`SCHEDULER_LOCK_KEY`) | tiga langkah `SCHEDULER_STEPS` |
+| `CleanupService.tick` | `0 3 * * *` (`CLEANUP_CRON`) | `batas-harian:cleanup` (`CLEANUP_LOCK_KEY`) | pembersihan `sync_receipts` dan `refresh_tokens` |
+
+**Kunci (`advisory-lock.ts`).** `withAdvisoryLock(dataSource, key, work)`: koneksi khusus (`createQueryRunner`), `pg_try_advisory_lock(hashtextextended(key, 0))`. Tidak dapat → `{ acquired: false }` tanpa menjalankan apa pun (instance/tick lain sedang jalan). Dapat → `work()`, lalu `pg_advisory_unlock` di `finally` pada koneksi yang sama, koneksi dilepas. Kunci sesi (bukan `xact`) karena putaran tidak dibungkus satu transaksi DB; tiap langkah memakai transaksinya sendiri per pengguna/aturan (`lockUserWrites`, §3.4). Kunci sesi lepas otomatis bila koneksi putus. Kunci tick dan pembersihan berbeda, jadi keduanya tidak saling menunggu.
+
+**Tick (`SchedulerRunner`).** `tick()`: `SCHEDULER_ENABLED=false` → selesai tanpa koneksi DB; selain itu `run(new Date())`. `run(now): Promise<boolean>` (`false` = kunci dipegang pelari lain; tes memanggilnya langsung) menjalankan langkah `SCHEDULER_STEPS` (`scheduler-steps.ts`, `SchedulerStep { name, run(now) → { done, failed, counts } }`) berurutan dengan `now` yang sama:
+
+| # | Nama di log | Pemanggilan | `done` | Rincian |
+| --- | --- | --- | --- | --- |
+| 1 | `pending-timezones` | `UsersService.applyPendingTimezones(now)` → `{applied, failed}` | `applied` | §8.1 |
+| 2 | `recurring-transactions` | `RecurringService.generateDue(now)` → `{rules, created, skipped, failed}` | `created + skipped` | §8.11 |
+| 3 | `daily-snapshots` | `SnapshotService.generateMissing(now)` → `{users, created, failed}` | `created` | §8.10 |
+
+Urutan: zona tertunda dulu supaya dua langkah berikutnya memakai zona efektif yang baru; transaksi berulang sebelum snapshot supaya kemunculan kemarin (termasuk penyusulan) sudah terhitung di snapshot kemarin. `skipped` ikut `done` karena aturan dimajukan dan `lastError` terisi.
+
+**Isolasi langkah (D-45).** Tiap langkah dibungkus `try/catch`: langkah yang melempar dicatat dan langkah berikutnya **tetap jalan**; `run` tidak melempar karena langkah, dan kunci dilepas di `finally`. Kegagalan per unit (pengguna/aturan) sudah diisolasi di dalam langkah (transaksi sendiri, dihitung `failed`). Kasus langkah gagal total yang diketahui: `generateDue` memilih kandidat dengan `AT TIME ZONE users.timezone` (tzdata PostgreSQL), sedangkan `@IsTimeZone()` memvalidasi dengan ICU Node; zona yang dikenal Node tetapi tidak oleh PostgreSQL menggagalkan query kandidat untuk **semua** pengguna. Isolasi menjaga zona tertunda dan snapshot tetap jalan, dan error-nya muncul di setiap tick sampai data diperbaiki.
+
+**Log (konteks `SchedulerRunner`).**
+
+| Level | Pesan | Kapan |
+| --- | --- | --- |
+| `error` | `Langkah worker "<nama>" gagal; langkah berikutnya tetap jalan` + stack | langkah melempar |
+| `warn` | `Langkah worker "<nama>": <n> gagal (<angka>); rincian di log error sebelumnya` | `failed` > 0; rincian per id dicatat `error` oleh `UsersService`/`RecurringService`/`SnapshotService` |
+| `log` | `Tick worker <now ISO>: pending-timezones(applied=1 failed=0); recurring-transactions(rules=2 created=2 skipped=0 failed=0); daily-snapshots(users=1 created=1 failed=0)` | hanya bila Σ `done` > 0; langkah yang melempar ditulis `<nama>(ERROR)` |
+| `error` | `Tick worker gagal` + stack | koneksi/kunci gagal (di luar langkah); tidak dilempar dari cron |
+
+Tick tanpa pekerjaan dan tanpa kegagalan tidak menulis apa pun (288 tick per hari).
+
+**Pembersihan harian (`CleanupService`, D-46).** `run(now): Promise<{ syncReceipts, refreshTokens } | null>` (`null` = kunci dipegang pelari lain):
+- `sync_receipts` dengan `createdAt < now − 90 hari` (`SYNC_RECEIPT_RETENTION_DAYS`) dan `refresh_tokens` dengan `expiresAt < now − 7 hari` (`REFRESH_TOKEN_RETENTION_DAYS`); tepat di batas tetap disimpan. Token dicabut yang belum kedaluwarsa tidak tersentuh.
+- Per batch `CLEANUP_BATCH_SIZE` (1000): `DELETE … WHERE "id" IN (SELECT "id" … WHERE <kolom> < cutoff LIMIT 1000)`, tiap batch commit sendiri (tanpa transaksi pembungkus) sampai batch < 1000, supaya tidak menahan kunci baris lama. `createdAt`/`expiresAt` tidak berindeks: tiap batch memindai tabel; diterima untuk skala MVP (indeks butuh migrasi baru bila tabel membesar).
+- Log `Pembersihan <now ISO>: syncReceipts=<n> refreshTokens=<n>` hanya bila ada yang dihapus; error → `Pembersihan harian gagal` (tidak dilempar dari cron).
+- Dampak: operasi sinkron yang dikirim ulang setelah receipt-nya terhapus diproses ulang writer (create → `conflict` + baris server, bukan `duplicate`); token rotasi lama yang sudah terhapus lalu dipakai lagi → `refreshTokenInvalid` tanpa mencabut family (deteksi reuse hanya berlaku sampai 7 hari setelah token itu kedaluwarsa).
+
+**Menjalankan, mematikan, mengamati.**
+- Default menyala. Beberapa instance boleh menyala bersamaan (kunci advisory memilih satu pelari per putaran). `SCHEDULER_ENABLED=false` mematikan kedua cron di instance itu tanpa memengaruhi API (darurat, mis. langkah yang merusak data; aktifkan lagi → penyusulan otomatis: snapshot maks 62 tanggal per pengguna per tick, kemunculan ≥ hari ini − 31 hari maks 31 per aturan per tick). Tidak ada endpoint/CLI untuk menjalankan manual.
+- Amati log konteks `SchedulerRunner` dan `CleanupService`; `warn`/`error` = perlu tindakan. Per aturan, `recurring_rules.lastError` menyimpan kode kemunculan terakhir yang ditolak writer (tampil di FE).
+- Jam: langkah memakai `now` yang disuntik, kecuali `BudgetsService.ensureCurrent` (pergantian periode di langkah snapshot) dan batas `occurredOn` writer, yang membaca jam proses. Di produksi sama (`tick` memakai `new Date()`); uji memalsukan `Date` ke `now`.
+
+**Uji.** Unit `scheduler-runner.service.spec.ts`: urutan dan `now`, langkah melempar tidak menghentikan langkah lain (juga semuanya melempar), `warn` untuk `failed`, ringkasan hanya bila ada pekerjaan, kunci tidak didapat → tanpa langkah dan tanpa unlock, flag mati → tanpa koneksi, error koneksi tidak lolos dari cron. E2E `test/jobs.e2e-spec.ts` (`JobsModule` utuh, `now` disuntik, `Date` dipalsukan): satu tick menerapkan zona tertunda (Jakarta → Tokyo), lalu membuat transaksi berulang ber-offset +09:00, lalu snapshot kemarin yang memuat transaksi itu; tick diulang tidak mengubah baris apa pun; tiap langkah dipaksa melempar → dua lainnya tetap menghasilkan data dan error menyebut nama langkah; dua `run` serentak → `true`/`false` tanpa duplikat, pembersihan tetap jalan selama tick memegang kuncinya; `SCHEDULER_ENABLED=false` → `tick()` keduanya tanpa efek; pembersihan dengan batas tepat 90/7 hari, token dicabut belum kedaluwarsa, dan > 2 batch.
+
+### 8.10 Batas harian `GET /daily-limit` dan snapshot harian (F07, D-01, D-02, D-05, D-39, D-47, A-S3-1, A-S3-3, A-S3-8, S3-BE-2)
+`DailyLimitModule` (`src/modules/daily-limit/`, mengimpor `BudgetsModule` dan `TransactionsModule`; didaftarkan di `AppModule` oleh S3-BE-7). Mengekspor `SnapshotService` untuk langkah 3 tick (§8.9). Query lewat `DataSource`/`EntityManager`, tanpa `forFeature`. Model data: §7.12.
+
+| Rute | Perilaku |
+| --- | --- |
+| `GET /daily-limit?date=` | `200 {data: DailyLimitDto}` (kontrak S3 §2). `date` opsional, default hari ini; hari ini → `source: 'live'`; lampau → `source: 'snapshot'`. |
+
+**Hari ini** = `toLocalDate(now, users.timezone)` (zona efektif; zona tertunda baru berlaku setelah langkah worker menerapkannya, D-40).
+
+**Live (hari ini).**
+- Anggaran = `BudgetsService.findCurrent` (membuat periode berjalan secara lazy seperti `GET /budgets/current`, A-25). `null` → 404 `budgetNotFound` (tanpa membuat anggaran pertama).
+- F = `BudgetsService.toDto(...).flexibleFund` (sama dengan `BudgetDto.flexibleFund`); `null` → 400 `incomeRequired`.
+- U_prev dan s = `TransactionsService.flexibleSpent(userId, {periodStart, today})` (BR-2, §8.4), hanya transaksi yang sudah tersinkron (A-S3-3).
+- `totalDays`/`daysLeft` = `periodProgress`; `limit`, `remainingToday`, `remainingPeriod`, `status`, `initialPlan` = `dailyLimit`; `carryOver` = `dailySnapshot`. Tidak ada rumus di service.
+- `findCurrent` membaca jamnya sendiri: bila batas periode lewat di antara kedua pembacaan jam, tanggal hari ini dibaca ulang supaya berada di periode yang didapat.
+
+**Snapshot (tanggal lampau).** Nilai persis baris `daily_snapshots (userId, date)`, tidak dihitung ulang (A-S3-1, F07-5): `spentToday = spent`, `limit = plannedLimit`, `remainingToday = plannedLimit − spent`, `remainingPeriod = flexibleFund − spentBeforeToday − spent`, `periodEnd = date + daysLeft − 1`, `periodStart = periodEnd − totalDays + 1` (dari snapshot sendiri, bukan anggaran sekarang). Tidak ada baris → 404 `snapshotNotFound` (`attr: date`), termasuk pengguna tanpa anggaran.
+
+**Error.** 400 `dateInFuture` (`attr: date`); validasi `date`: `isDateString`/`matches` (bukan `YYYY-MM-DD` kalender valid), `minDate` (< `2000-01-01`), `whitelistValidation` (query lain); 400 `incomeRequired`; 404 `budgetNotFound` (dipakai ulang dari `allocations.exceptions.ts`); 404 `snapshotNotFound`. Kode baru di `daily-limit.exceptions.ts`.
+
+**`SnapshotService`.**
+- `compute(userId, budget, date, manager?) → {values, result} | null`: jalur hitung bersama live dan snapshot; `null` = `income` null.
+- `computeFor(manager, userId, date) → SnapshotValues | null`: anggaran = baris yang memuat `date` (`periodStart DESC` bila tumpang tindih); `null` bila tidak ada baris anggaran atau tanpa `income`.
+- `generateMissing(now) → {users, created, failed}` (kontrak S3 §7.3, D-39):
+  - Pengguna ber-anggaran berhalaman (kursor `users.id`, 100 per halaman); `users` = jumlah yang diperiksa.
+  - Per pengguna: `today = toLocalDate(now)`, batas = `toLocalDate(now − 5 menit)`. Kandidat = setiap `D < batas` yang dimuat baris anggaran ber-`income` dan belum punya snapshot, tertua dulu (`generate_series` per anggaran + `NOT EXISTS`), maks 62 per pengguna per pemanggilan.
+  - Pra-cek tanpa kunci: pengguna yang lengkap dan periodenya belum lewat tidak membuka transaksi. Selain itu satu transaksi per pengguna dengan `lockUserWrites`: bila `today > MAX(periodEnd)` → `BudgetsService.ensureCurrent` (periode baru, salinan F02-5); kandidat dibaca ulang; `computeFor` per tanggal (F, U_prev, s keadaan saat itu); satu `INSERT … ON CONFLICT DO NOTHING RETURNING id` (`created` = baris yang benar-benar masuk).
+  - Kegagalan pengguna → rollback transaksinya, `Logger.error` dengan `userId`, `failed += 1`, pengguna berikutnya tetap jalan; pemanggilan berikutnya mencoba lagi. Idempoten: diulang atau dua pelari → tanpa duplikat, baris lama (termasuk `createdAt`) tidak berubah.
+- Tanggal yang dilewati karena anggarannya belum punya `income` tetap menjadi kandidat: bila `income` diisi kemudian, tanggal itu mendapat snapshot dengan F saat dibuat (mengisi mundur; batasan yang diterima, D-47). Tanggal tanpa baris anggaran (celah periode) tidak pernah mendapat snapshot.
+
+**Uji.** `test/daily-limit.e2e-spec.ts` (memalsukan hanya `Date`, 2027-03-15 12:00 WIB): contoh PRD (116.666 dan 105.000) sama dengan `engine.dailyLimit`, D-01, isi U, periode lazy, zona UTC−11, snapshot persis setelah income/transaksi lampau berubah, semua error, IDOR. `test/snapshots.e2e-spec.ts` (`now` disuntik): nilai engine, idempoten dan tidak ditulis ulang, penyusulan, tanggal tanpa anggaran/income, batas 00:05 di Asia/Jakarta dan America/New_York, batas 62, pergantian periode lewat `ensureCurrent`, kegagalan satu pengguna.
+
+### 8.11 Transaksi berulang `/recurring` (F08, D-41, D-42, D-43, K-S3-4a, K-S3-5a, K-S3-6a, A-S3-2, A-S3-4, A-S3-5, S3-BE-3)
+`RecurringModule` (`src/modules/recurring/`, mengimpor `TransactionsModule` untuk `TransactionWriter`; didaftarkan di `AppModule` oleh S3-BE-7). Mengekspor `RecurringService` untuk langkah 2 tick (§8.9). `RecurringService extends UserScopedService<RecurringRule>`; `orderBy` whitelist `createdAt`, `name`, `nextRunOn`. Model data: §7.13.
+
+| Rute | Perilaku |
+| --- | --- |
+| `GET /recurring` | `200` list `RecurringRuleDto` + `meta`. `status=active\|paused\|all` (default `all`, berdasarkan `pausedAt`). `search`/`withDeleted`/`onlyDeleted` → 400 `whitelistValidation` (pola goals). |
+| `GET /recurring/upcoming?days=` | `200 {data: RecurringUpcomingDto[]}`; didaftarkan sebelum `:id`. Lihat "Pengingat". |
+| `POST /recurring` | `201 {data}`; `nextRunOn` = kemunculan pertama ≥ `startOn`. |
+| `PATCH /recurring/:id` | `200 {data}`; hanya ke depan. |
+| `DELETE /recurring/:id` | `204`, hard delete. Transaksi yang sudah dibuat tidak merujuk aturan dan tetap ada. |
+
+Aturan pengguna lain → 404 `notFound`. Akun/kategori pengguna lain → 400 `accountNotFound`/`categoryNotFound` (`attr` = field). Akun/kategori yang diarsip diterima (A-16), yang soft-deleted tidak.
+
+**Jadwal (`schedule.ts`, fungsi murni).** Aritmetika `LocalDate` sendiri (nomor hari sejak 1970-01-01, `days_from_civil`), tanpa `Date`, zona waktu, atau engine. `firstOccurrenceOnOrAfter(schedule, date)`, `nextOccurrenceAfter(schedule, date)`: `daily` setiap hari; `weekly` `dayOfWeek` 1..7 (1 = Senin, ISO); `monthly` `dayOfMonth` 1..31 dijepit ke hari terakhir bulan (31 → 28/29 Februari, 30 April). Kemunculan berikutnya selalu dari `dayOfMonth` asli (28 Feb → 31 Mar).
+
+**Validasi (create/PATCH).** DTO per field dulu (`isNotEmpty`, `isIn`, `isUuid`, `min`/`max`, `isInt`, `maxLength`, `isDateString`, `minDate`, `whitelistValidation`); `name` di-trim 1–50; `note` di-trim ≤ 200, `''` → `null`; field nullable (`categoryId`, `note`, `dayOfWeek`, `dayOfMonth`) boleh tidak dikirim pada create (= `null`). Lalu di service, satu transaksi + `lockUserWrites`, semua error 400 dikumpulkan:
+- `scheduleFieldInvalid` (`attr: dayOfWeek|dayOfMonth`): weekly ⇔ `dayOfWeek`, monthly ⇔ `dayOfMonth`, daily ⇒ keduanya null (cermin CHECK skema). PATCH memeriksa nilai akhir (lama + patch): ganti `frequency` wajib mengirim field yang tidak berlaku sebagai `null`.
+- `categoryRequired` / `categoryNotAllowed` (`attr: categoryId`): expense tanpa kategori / income berkategori.
+- `startOnInPast` (`attr: startOn`): `startOn` < hari ini (zona efektif, jam proses). PATCH hanya bila `startOn` diubah.
+- `recurringTypeImmutable` (`attr: type`, PATCH): `type` berbeda dari aturan; `type` sama diterima tanpa efek.
+- Kepemilikan akun/kategori (setelah pemeriksaan murni lolos; PATCH hanya bila berubah).
+- 409 `recurringLimitReached`: `COUNT(*)` aturan (aktif + dijeda) ≥ 50, di bawah `lockUserWrites` sehingga POST serentak tidak melewati batas.
+
+**PATCH hanya ke depan (F08-4).**
+- `name/amount/note/accountId/categoryId`: hanya kolom itu; `nextRunOn`/`lastRunOn` tetap (kemunculan tertunda dibuat worker dengan nilai baru).
+- Jadwal berubah (`frequency/dayOfWeek/dayOfMonth/startOn` berbeda) pada aturan aktif: `nextRunOn` = kemunculan pertama ≥ max(hari ini, `startOn`) dan > `lastRunOn`. Kemunculan tertunda jadwal lama hilang.
+- `paused: true`: `pausedAt = now`, `nextRunOn = null` (idempoten, `pausedAt` tidak bergeser). `paused: false`: `pausedAt = null`, `nextRunOn` seperti perubahan jadwal; kemunculan selama dijeda tidak dibuat.
+- Semua PATCH di bawah `lockUserWrites`, sama dengan worker, sehingga jeda tidak ditimpa worker yang sedang memproses aturan itu.
+
+**Pengingat (`GET /recurring/upcoming`, F08-3, D-43).** `days` 1–31 (default 7). Per aturan aktif: `dueOn` = kemunculan pertama ≥ max(hari ini, `nextRunOn`) (aturan yang tertinggal worker → hari ini). Masuk bila `daysUntil = dueOn − hari ini < days` (jendela hari ini … hari ini + days − 1). `isFixedBill` = expense dengan kategori `kind = fixed`; `remind = isFixedBill && daysUntil ≤ 2`. Urut `dueOn`, lalu `name`.
+
+**Worker `RecurringService.generateDue(now) → {rules, created, skipped, failed}` (kontrak S3 §3.1, §7.2).**
+- Kandidat: `pausedAt IS NULL AND nextRunOn ≤ (now AT TIME ZONE users.timezone)::date`, kursor `recurring_rules.id` (100 per halaman). Batas tambahan konstan `nextRunOn ≤ (now UTC + 14 jam)::date` membuat indeks parsial `IDX_recurring_rules_nextRunOn_active` terpakai.
+- Per aturan satu transaksi + `lockUserWrites(userId)`; aturan dibaca ulang setelah kunci. Kemunculan dari `nextRunOn` maju sampai hari ini, tertua dulu:
+  - `dueOn` < hari ini − 31 → dilewati tanpa dibuat (`skipped`), tanpa batas jumlah (D-42).
+  - Sisanya lewat `TransactionWriter.apply(manager, userId, op, { origin: 'system' })`, maks 31 per aturan per pemanggilan (sisa diproses tick berikutnya).
+  - `created`/`duplicate` → `lastError = null`; `rejected` → `lastError = errors[0].code`; `conflict` → `lastError = 'conflict'`. Kemunculan yang ditolak dilewati (`skipped`) dan tidak diulang.
+  - `lastRunOn` = `dueOn` terakhir yang diproses; `nextRunOn` = kemunculan berikutnya (tidak pernah `null` untuk aturan aktif).
+- Operasi writer (tabel kontrak §3.1): `id = clientId = UUIDv5(namespace konstan, "<ruleId>:<dueOn>")` (`occurrence.ts`, `node:crypto` SHA-1; namespace `5d0b5c8e-7f1a-4c36-9a43-2f6c1e8b7d21` tidak boleh diubah), `baseVersion: null`, `source: 'recurring'`, `type/accountId/categoryId/amount` dari aturan saat itu, `occurredOn = dueOn`, `occurredAt` = 00:00 waktu dinding zona pengguna pada `dueOn`, ber-offset (`zonedIsoFormatter`); bila 00:00 dilompati DST (mis. America/Santiago) → instan valid pertama hari itu. `note = (rule.note ?? rule.name)` dipotong 200.
+- Exception satu aturan → rollback transaksi aturan itu (`nextRunOn` tidak maju), `Logger.error` dengan `ruleId`/`userId`, `failed += 1`, aturan lain tetap jalan. Query kandidat yang gagal (mis. zona tidak dikenal PostgreSQL) menggagalkan seluruh langkah: lihat isolasi §8.9.
+- Idempoten: `now` sama diulang tidak menambah baris (`nextRunOn` sudah maju; bila diproses ulang, writer `duplicate`, termasuk baris yang sudah dihapus pengguna, yang tidak dihidupkan lagi). Transaksi hasil worker sampai ke klien lewat `GET /sync/transactions`; expense recurring kategori fleksibel menambah U.
+- Writer memeriksa `occurredOn ≤ hari ini + 1` dengan jam proses, bukan `now` (sama di produksi; uji memalsukan `Date`).
+
+**Uji.** `schedule.spec.ts` (aritmetika tanggal, kabisat 2000/2100/2028, mingguan semua hari, lintas tahun, tanggal 1/29/30/31 dan jepit Februari), `occurrence.spec.ts` (vektor UUID v5 RFC, determinisme, 00:00 beberapa zona termasuk lompatan DST Santiago). `test/recurring.e2e-spec.ts` (jam dipalsukan 2027-03-15 12:00 WIB): CRUD, semua error §3, IDOR, batas 50 termasuk 3 POST serentak, PATCH hanya ke depan, jeda/lanjut tanpa backfill, upcoming, hapus aturan tidak menghapus transaksi. `test/recurring-generator.e2e-spec.ts` (`now` disuntik, `Date` dipalsukan): bulanan 31 Jan → 28 Feb, field §3.1 dan pull sinkron, idempoten, penyusulan 31 hari, penolakan writer → `lastError`, kegagalan satu aturan.
 
 ## 9. Selisih dokumentasi API (Scalar `/api/iqro`) vs kontrak
 
@@ -877,3 +1028,24 @@ Dokumen OpenAPI dihasilkan dari kode (`SwaggerModule.createDocument`) dan diband
 | `detail` galat | Sebagian `detail` berbahasa Inggris (mis. `allocationExceedsFund`: "Total allocations would exceed the flexible fund.", pesan class-validator); kode (`code`) tetap kunci pemetaan FE, bukan `detail` | §3 (D-14) |
 
 Cara memeriksa ulang: sama seperti §9.1; `test/app.e2e-spec.ts` memeriksa daftar rute ↔ dokumen OpenAPI dan bentuk skema S2 di atas.
+
+### 9.2 Sprint 3: vs kontrak S3 §2–§5, §8 (S3-BE-8)
+Dokumen OpenAPI `AppModule` dibandingkan dengan kontrak S3. Rute #23–#28 ada, bertanda `bearer`, dan 401 tanpa token; `GET/PATCH /me` mengembalikan `ResponseMeDto` (`pendingTimezone` nullable, `PendingTimezoneDto` `{timezone, effectiveOn}`); `DELETE /accounts/:id` 409 menyebut `accountHasTransactions` dan `accountHasRecurringRules`; `source` di `ResponseTransactionDto`/`TransactionInputDto` = `manual|adjustment|recurring` dan deskripsi input menyebut `sourceNotAllowed`/`sourceImmutable`. Field wajib `DailyLimitDto`, `RecurringRuleDto`, `RecurringUpcomingDto` sama dengan kontrak, termasuk `nullable`; kesembilan kode §8 muncul di deskripsi respons/field. Semua dijaga `test/app.e2e-spec.ts` ("dokumen OpenAPI S3 …").
+
+| # | Selisih | Perbaikan | Status |
+| --- | --- | --- | --- |
+| 1 | `GET /recurring` parameter `orderBy` memakai deskripsi umum `QueryParameterDto` ("default `createdAt`, `name`"), padahal whitelist rute ini `createdAt`, `name`, `nextRunOn` | `@ApiQuery({ name: 'orderBy', … })` di `RecurringController.findAll` (menimpa parameter dari DTO; hanya dokumentasi) | **diperbaiki** |
+
+**Sisa yang disengaja (pola S2, §9.1):** respons generik dari helper (`GET /daily-limit` dan `PATCH /recurring/{id}` ikut memuat contoh 409 `duplicateError`, 403/415/429/500 umum); envelope `allOf: [{}, …]`; contoh 400 bawaan (`required`, `minLength`) di `GET /recurring`; `LocalDate` (`date`, `startOn`, `nextRunOn`, `dueOn`, …) bertipe `string` tanpa `format: date`, sama dengan `occurredOn`/`periodStart` S2.
+
+**Selisih perilaku yang sah vs teks kontrak (kode benar; dikumpulkan untuk FE):**
+
+| Kontrak S3 | Perilaku nyata | Rujukan |
+| --- | --- | --- |
+| §3 `RecurringRuleInput`: `categoryId`, `note`, `dayOfWeek`, `dayOfMonth` bertipe `… \| null` | Pada `POST` boleh tidak dikirim (= `null`) | §8.11 |
+| §3 #26 PATCH "kecuali `type`" | `type` boleh dikirim bila sama dengan aturan (tanpa efek); berbeda → `recurringTypeImmutable` | §8.11 |
+| §3 #28 "dalam `days` hari dari hari ini, inklusif" | Jendela hari ini … hari ini + days − 1 (`daysUntil < days`) | §8.11 |
+| §3 `lastError` "kode error" | Selain kode writer, `'conflict'` bila writer membalas `conflict` | §8.11 |
+| §3.1 "kemunculan dilewati" | `skipped` juga menghitung kemunculan > 31 hari; transfer recurring ditolak `transferInvalid` | §8.4, §8.11 |
+| §5 sesi auth | Login/register/refresh tidak membawa `pendingTimezone`; hanya `GET/PATCH /me` | §8.1, D-49 |
+| §7 snapshot "`D` tanpa `income` dilewati" | Dilewati sampai `income` diisi, lalu diisi mundur dengan F saat itu | §8.10, D-47 |

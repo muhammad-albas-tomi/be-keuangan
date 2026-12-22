@@ -8,6 +8,7 @@ import { CategoriesModule } from 'src/modules/categories/categories.module';
 import { DEFAULT_CATEGORIES } from 'src/modules/categories/categories.service';
 import { Categories } from 'src/modules/categories/entities/categories.entity';
 import { GoalType } from 'src/modules/goals/enums/goal-type.enum';
+import { RecurringRuleType } from 'src/modules/recurring/enums/recurring-rule-type.enum';
 import { SyncReceipt } from 'src/modules/sync/entities/sync-receipt.entity';
 import { TransactionSource } from 'src/modules/transactions/enums/transaction-source.enum';
 import { TransactionType } from 'src/modules/transactions/enums/transaction-type.enum';
@@ -26,6 +27,10 @@ import {
   createFixedItem,
   createGoal,
 } from './utils/planning-factories';
+import {
+  createDailySnapshot,
+  createRecurringRule,
+} from './utils/sprint3-factories';
 
 interface ErrorBody {
   type: string;
@@ -34,6 +39,10 @@ interface ErrorBody {
 
 interface SessionBody {
   data: { accessToken: string; user: { id: string; email: string } };
+}
+
+interface AccountBody {
+  data: { id: string };
 }
 
 /**
@@ -70,24 +79,24 @@ interface Actor {
  * Data yang disemai `signUp` untuk setiap pengguna, per tabel (satu sesi refresh dari register;
  * `loginAgain` menambah satu). S2: akun kedua; lima transaksi (pengeluaran, pemasukan, transfer,
  * penyesuaian, satu tombstone); tiga receipt sinkron; satu anggaran dengan satu tagihan tetap dan
- * satu jatah; dua target (tabungan utama dan batas belanja yang diarsip). Akun dan kategori yang
- * dirujuk transaksi, tagihan, dan jatah memakai FK `NO ACTION` (D-30): `DELETE /me` tetap harus
- * menghapus semuanya dalam satu `DELETE FROM users` (B5).
+ * satu jatah; dua target (tabungan utama dan batas belanja yang diarsip). S3: dua snapshot harian,
+ * dua aturan berulang (aktif dan dijeda), satu transaksi `recurring` hasil aturan. Akun dan
+ * kategori yang dirujuk transaksi, tagihan, jatah, dan aturan berulang memakai FK `NO ACTION`
+ * (D-30): `DELETE /me` tetap harus menghapus semuanya dalam satu `DELETE FROM users` (B5).
  */
 const SEEDED: Rows = {
   users: 1,
   refresh_tokens: 1,
   accounts: 2,
   categories: DEFAULT_CATEGORIES.length,
-  transactions: 5,
+  transactions: 6,
   sync_receipts: 3,
   budgets: 1,
   budget_fixed_items: 1,
   category_allocations: 1,
   goals: 2,
-  // S3: cascade kedua tabel dibuktikan `test/sprint3-schema.e2e-spec.ts`; penyemaian di sini menyusul (S3-BE-8).
-  daily_snapshots: 0,
-  recurring_rules: 0,
+  daily_snapshots: 2,
+  recurring_rules: 2,
 };
 
 const EMPTY: Rows = Object.fromEntries(
@@ -150,11 +159,10 @@ describe('Hapus akun DELETE /me (e2e)', () => {
         openingBalance: 50,
       });
     expect(account.status).toBe(201);
-    await seedLedger(
-      data.user.id,
-      (account.body as { data: { id: string } }).data.id,
-    );
+    const { data: created } = account.body as AccountBody;
+    await seedLedger(data.user.id, created.id);
     await seedPlanning(data.user.id);
+    await seedSprint3(data.user.id, created.id);
 
     return {
       id: data.user.id,
@@ -242,6 +250,37 @@ describe('Hapus akun DELETE /me (e2e)', () => {
       userId,
       type: GoalType.SPENDING_CAP,
       archivedAt: new Date(),
+    });
+  }
+
+  /**
+   * Baris S3: snapshot dua hari, aturan berulang aktif (pengeluaran, merujuk akun dan kategori
+   * pengguna) dan dijeda (pemasukan), plus satu transaksi `recurring` seperti buatan worker.
+   */
+  async function seedSprint3(userId: string, accountId: string): Promise<void> {
+    const food = await ds
+      .getRepository(Categories)
+      .findOneByOrFail({ userId, name: 'Makan' });
+    await createDailySnapshot(ds, { userId, date: '2027-01-01' });
+    await createDailySnapshot(ds, { userId, date: '2027-01-02' });
+    await createRecurringRule(ds, {
+      userId,
+      accountId,
+      categoryId: food.id,
+    });
+    await createRecurringRule(ds, {
+      userId,
+      accountId,
+      type: RecurringRuleType.INCOME,
+      categoryId: null,
+      pausedAt: new Date(),
+      nextRunOn: null,
+    });
+    await createTransaction(ds, userId, {
+      source: TransactionSource.RECURRING,
+      accountId,
+      categoryId: food.id,
+      occurredOn: '2027-01-01',
     });
   }
 

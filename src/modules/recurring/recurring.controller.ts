@@ -19,6 +19,7 @@ import {
   ApiNotFoundResponse,
   ApiOkResponse,
   ApiOperation,
+  ApiQuery,
   ApiTags,
   getSchemaPath,
 } from '@nestjs/swagger';
@@ -63,6 +64,19 @@ export class RecurringController {
     ResponseRecurringRuleDto,
     'Daftar aturan berulang (filter status, default all; orderBy createdAt|name|nextRunOn)',
   )
+  // Deskripsi `orderBy` bawaan `QueryParameterDto` menyebut whitelist umum (`createdAt`, `name`).
+  @ApiQuery({
+    name: 'orderBy',
+    required: false,
+    description:
+      'Field:arah dipisah koma. Field yang diterima: `createdAt`, `name`, `nextRunOn` (lainnya → 400 `isIn`). Default `createdAt:DESC`.',
+    example: 'nextRunOn:ASC',
+    schema: {
+      type: 'string',
+      pattern:
+        '^[a-zA-Z_][a-zA-Z0-9_]*:(ASC|DESC)(?:,[a-zA-Z_][a-zA-Z0-9_]*:(ASC|DESC))*$',
+    },
+  })
   async findAll(
     @CurrentUser('id') userId: string,
     @Query() query: FilteringRecurringDto,

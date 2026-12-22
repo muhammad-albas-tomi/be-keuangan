@@ -299,6 +299,35 @@ F08-3 dipenuhi di S3 lewat `GET /recurring/upcoming` (`remind` = tagihan tetap d
 - **A-S3-7** Peringatan jatah amplop habis (F06-4) = pemakaian kategori ≥ 100% jatah periode berjalan, tanpa ambang 80%, tidak memblokir pencatatan.
 - A-S3-2, A-S3-4, A-S3-5, A-S3-8 dirinci di D-39 dan D-41.
 
+Keputusan pelaksanaan fase 2–3 Sprint 3 di bawah diambil saat implementasi dan integrasi (S3-BE-2..BE-8), tidak mengubah kontrak; rinciannya di TECHNICAL_DOCUMENTATION §8.
+
+### D-45 — Langkah worker terisolasi (S3-BE-7; BERLAKU, merinci D-38)
+- Langkah tick yang melempar dicatat (`error`, nama langkah) dan langkah berikutnya **tetap jalan**; tick tidak melempar ke cron, kunci advisory tetap dilepas. Menggantikan perilaku kerangka S3-BE-1 (langkah gagal menghentikan sisa tick).
+- Alasan: ketiga langkah tidak saling bergantung untuk kebenaran data (semuanya idempoten dan membaca keadaan DB terkini), sedangkan satu langkah yang rusak (mis. zona waktu yang dikenal ICU Node tetapi tidak oleh tzdata PostgreSQL menggagalkan query kandidat transaksi berulang) tidak boleh menghentikan snapshot dan zona tertunda semua pengguna.
+- Log: `warn` bila langkah melaporkan `failed` > 0, satu baris `log` ringkasan hanya bila ada pekerjaan, diam bila tidak ada apa-apa. `skipped` transaksi berulang dihitung sebagai pekerjaan (aturan dimajukan, `lastError` terisi).
+
+### D-46 — Pembersihan harian (S3-BE-7; BERLAKU, merinci D-38 dan menutup catatan D-27)
+- `CleanupService` 03:00 UTC dengan kunci advisory sendiri (tidak menunggu tick), mematuhi `SCHEDULER_ENABLED`. Batas tegas: `sync_receipts.createdAt < now − 90 hari`, `refresh_tokens.expiresAt < now − 7 hari` (tepat di batas tetap). Token dicabut yang belum kedaluwarsa tidak dihapus.
+- Hapus per batch 1000 baris, tiap batch commit sendiri. Tanpa indeks baru pada `createdAt`/`expiresAt` (pindai tabel per batch diterima untuk skala MVP; indeks butuh migrasi bila tabel membesar).
+- Konsekuensi yang diterima: operasi sinkron yang dikirim ulang > 90 hari kemudian diproses ulang writer (create → `conflict`), bukan `duplicate`; token rotasi lama yang dipakai lagi > 7 hari setelah kedaluwarsa → `refreshTokenInvalid` tanpa mencabut family.
+
+### D-47 — Snapshot tanggal tanpa `income` diisi mundur (S3-BE-2; BATASAN DITERIMA, perbaikan S4)
+- Tanggal yang dilewati karena anggarannya belum punya `income` tidak ditandai. Bila `income` diisi belakangan, langkah snapshot membuat snapshot tanggal-tanggal itu dengan F saat dibuat (U_prev/s tetap per tanggal). Tanggal tanpa baris anggaran sama sekali tidak pernah mendapat snapshot (A-S3-8).
+- Dampak: laporan S4 bisa menampilkan hari "hijau" sebelum pengguna mengisi pemasukan. Tidak diperbaiki di S3: tidak ada pembaca snapshot lampau di S3 (FE tidak memanggil `GET /daily-limit?date=` lampau) dan belum ada data produksi.
+- Perbaikan (mis. kolom `incomeSetOn` + batas bawah tanggal kandidat) dikerjakan di S4 bersama F10, sebelum uji coba, karena definisi "hari yang dilacak" ditentukan kebutuhan laporan.
+
+### D-48 — Aturan bentuk transaksi berlaku sama di jalur sinkron dan worker (S3-BE-4; BERLAKU)
+- Worker memakai `TransactionWriter.apply(…, { origin: 'system' })`; `origin` hanya argumen kode, tidak pernah dari payload. Satu-satunya beda jalur: create `source: 'recurring'` hanya boleh dari `system`, dan `system` mendapat `duplicate` untuk `id` + `clientId` yang sama (termasuk tombstone: transaksi berulang yang dihapus pengguna tidak dibuat ulang).
+- Selebihnya identik: validasi DTO, kombinasi tipe (pengeluaran `recurring` wajib kategori, pemasukan tanpa kategori, transfer `recurring` → `transferInvalid`), `occurredOn` ≤ hari ini + 1, kepemilikan akun/kategori, dan `sourceImmutable` pada update. Penolakan di jalur worker menjadi `recurring_rules.lastError` (`conflict` → `'conflict'`) dan kemunculan dilewati tanpa diulang.
+
+### D-49 — Sesi auth tidak membawa `pendingTimezone` (S3-BE-5; BERLAKU)
+`pendingTimezone` hanya ada di `GET/PATCH /me` (`MeDto`). Respons login/register/refresh tetap `UserDto` S1 agar bentuk sesi tidak berubah; FE membaca zona tertunda dari `GET /me` (dan me-refetch saat `effectiveOn ≤ hari ini`, kontrak §5).
+
+### D-50 — Keputusan kecil pelaksanaan Sprint 3 (BERLAKU)
+- `DELETE /accounts/:id`: cek transaksi dulu, aturan berulang kedua (akun bertransaksi hanya bisa diarsip, aturan masih bisa dihapus pengguna).
+- `GET /recurring/upcoming?days=N`: jendela hari ini … hari ini + N − 1.
+- `PATCH /recurring/:id` menerima `type` yang sama dengan aturan tanpa efek; berbeda → `recurringTypeImmutable`. Field nullable `POST /recurring` boleh tidak dikirim (= `null`).
+
 ## I. Masih terbuka (butuh input)
 
 | ID | Butuh | Dampak jika belum ada |

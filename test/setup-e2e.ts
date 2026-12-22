@@ -10,3 +10,6 @@ process.env.JWT_ACCESS_SECRET ??=
 process.env.CORS_ORIGINS ??= 'http://localhost:3000';
 // Tes mengasersi atribut `Secure` pada cookie refresh; `.env` dev lokal boleh `false` (HTTP).
 process.env.AUTH_COOKIE_SECURE ??= 'true';
+// Cron worker (`JobsModule`) tidak boleh jalan saat e2e, juga bila shell/.env menyalakannya:
+// tes memanggil `SchedulerRunner.run(now)` / `CleanupService.run(now)` langsung.
+process.env.SCHEDULER_ENABLED = 'false';
