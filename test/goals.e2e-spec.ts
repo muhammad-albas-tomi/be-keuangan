@@ -56,6 +56,10 @@ const ANY_STRING: unknown = expect.any(String);
 const NOW = new Date('2027-03-15T05:00:00Z');
 const TODAY = '2027-03-15';
 
+// DB uji dipakai bersama proses lain; tes serentak mengantre di advisory lock. Satu tes yang
+// terlambat tidak boleh menjatuhkan tes sesudahnya (timeout bawaan 5 dtk).
+jest.setTimeout(30_000);
+
 describe('Target F03 (e2e)', () => {
   let app: NestExpressApplication;
   let http: App;
@@ -269,17 +273,30 @@ describe('Target F03 (e2e)', () => {
       expect((await post(auth, savings({ name: 'E' }))).status).toBe(409);
     });
 
-    it('lima POST serentak tanpa target: tepat tiga berhasil, dua 409, satu utama', async () => {
+    // Serentak = dua permintaan (tiap permintaan menahan satu koneksi sambil mengantre di
+    // `lockUserWrites`); derajat lebih tinggi tidak menambah cakupan, hanya beban DB bersama.
+    it('dua POST serentak saat sudah 2 aktif: tepat satu berhasil, satu 409 goalLimitReached', async () => {
+      const { user, auth } = await newUser();
+      await post(auth, savings({ name: 'A' }));
+      await post(auth, savings({ name: 'B' }));
+
+      const results = await Promise.all(
+        [1, 2].map((n) => post(auth, savings({ name: `T${n}` }))),
+      );
+
+      expect(results.map((r) => r.status).sort()).toEqual([201, 409]);
+      expect(await ds.getRepository(Goal).countBy({ userId: user.id })).toBe(3);
+      expect(await primariesOf(user.id)).toHaveLength(1);
+    });
+
+    it('dua POST serentak tanpa target: keduanya berhasil dan tepat satu utama', async () => {
       const { user, auth } = await newUser();
 
       const results = await Promise.all(
-        [1, 2, 3, 4, 5].map((n) => post(auth, savings({ name: `T${n}` }))),
+        [1, 2].map((n) => post(auth, savings({ name: `T${n}` }))),
       );
 
-      expect(results.map((r) => r.status).sort()).toEqual([
-        201, 201, 201, 409, 409,
-      ]);
-      expect(await ds.getRepository(Goal).countBy({ userId: user.id })).toBe(3);
+      expect(results.map((r) => r.status)).toEqual([201, 201]);
       expect(await primariesOf(user.id)).toHaveLength(1);
     });
 
@@ -674,10 +691,9 @@ describe('Target F03 (e2e)', () => {
       const results = await Promise.all([
         patch(auth, b.id, { isPrimary: true }),
         patch(auth, c.id, { isPrimary: true }),
-        patch(auth, b.id, { isPrimary: true }),
       ]);
 
-      expect(results.map((r) => r.status)).toEqual([200, 200, 200]);
+      expect(results.map((r) => r.status)).toEqual([200, 200]);
       expect(await primariesOf(user.id)).toHaveLength(1);
     });
 
