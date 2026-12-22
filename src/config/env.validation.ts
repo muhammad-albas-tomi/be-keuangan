@@ -9,6 +9,7 @@ import {
   Max,
   Min,
   MinLength,
+  ValidateIf,
   validateSync,
 } from 'class-validator';
 
@@ -49,6 +50,29 @@ const toOriginList = ({ value }: RawValue): unknown =>
 
 /** `scheme://host[:port]` tanpa path/trailing slash, sesuai header `Origin`. */
 const ORIGIN_PATTERN = /^https?:\/\/[^/\s]+$/;
+
+const toTrimmedString = ({ value }: RawValue): unknown => {
+  const v = blankToUndefined(value);
+  return typeof v === 'string' ? v.trim() : v;
+};
+
+/** Kunci VAPID base64url keluaran `web-push generate-vapid-keys`: titik P-256 65 byte, skalar 32 byte. */
+const VAPID_PUBLIC_KEY_PATTERN = /^[A-Za-z0-9_-]{87}=?$/;
+const VAPID_PRIVATE_KEY_PATTERN = /^[A-Za-z0-9_-]{43}=?$/;
+/** Kontak VAPID (RFC 8292 §2.1): `mailto:` atau URL `https:`. */
+const VAPID_SUBJECT_PATTERN = /^(mailto:|https:\/\/)\S+$/;
+
+/**
+ * Web Push (kontrak S4 §10): ketiga `VAPID_*` diisi bersama atau dikosongkan bersama. Begitu salah
+ * satu terisi, ketiganya divalidasi (yang kosong → "wajib diisi"); semuanya kosong = Web Push mati.
+ */
+const vapidConfigured = (env: EnvironmentVariables): boolean =>
+  env.VAPID_PUBLIC_KEY !== undefined ||
+  env.VAPID_PRIVATE_KEY !== undefined ||
+  env.VAPID_SUBJECT !== undefined;
+
+const VAPID_REQUIRED_MESSAGE =
+  'wajib diisi bila salah satu VAPID_* diisi (ketiganya diisi bersama atau dikosongkan bersama)';
 
 /**
  * Variabel environment yang divalidasi saat boot (`ConfigModule.validate`).
@@ -123,6 +147,35 @@ export class EnvironmentVariables {
   @Transform(toBoolean)
   @IsBoolean({ message: 'harus `true` atau `false`' })
   SCHEDULER_ENABLED: boolean = true;
+
+  /** Kunci publik VAPID (base64url); diberikan ke klien lewat `GET /push/config`. */
+  @Transform(toTrimmedString)
+  @ValidateIf(vapidConfigured)
+  @Matches(VAPID_PUBLIC_KEY_PATTERN, {
+    message:
+      'harus kunci publik base64url 87 karakter (`web-push generate-vapid-keys`)',
+  })
+  @IsString({ message: VAPID_REQUIRED_MESSAGE })
+  VAPID_PUBLIC_KEY?: string;
+
+  /** RAHASIA: kunci privat VAPID. Pesan validasi tidak pernah memuat nilainya. */
+  @Transform(toTrimmedString)
+  @ValidateIf(vapidConfigured)
+  @Matches(VAPID_PRIVATE_KEY_PATTERN, {
+    message:
+      'harus kunci privat base64url 43 karakter (`web-push generate-vapid-keys`)',
+  })
+  @IsString({ message: VAPID_REQUIRED_MESSAGE })
+  VAPID_PRIVATE_KEY?: string;
+
+  /** Kontak pemilik server untuk layanan push: `mailto:` atau `https:`. */
+  @Transform(toTrimmedString)
+  @ValidateIf(vapidConfigured)
+  @Matches(VAPID_SUBJECT_PATTERN, {
+    message: 'harus diawali `mailto:` atau `https://`',
+  })
+  @IsString({ message: VAPID_REQUIRED_MESSAGE })
+  VAPID_SUBJECT?: string;
 }
 
 /**
