@@ -19,8 +19,10 @@ import {
 
 /**
  * Jatah (amplop) kategori fleksibel periode berjalan (F06-3, F06-5, D-11). Setiap tulis berjalan
- * dalam satu transaksi: kunci tulis per pengguna, lalu kunci baris anggaran (`FOR UPDATE`, sama
- * seperti `PUT /budgets/current`), sehingga cek Σ ≤ F dan penulisannya tidak bisa disalip tulis lain.
+ * dalam satu transaksi: kunci tulis per pengguna (advisory), lalu kunci baris anggaran
+ * (`FOR UPDATE`). Serialisasi dengan `PUT /budgets/current` berasal dari kunci baris anggaran,
+ * karena `BudgetsService.updateCurrent` tidak memakai kunci pengguna; kunci pengguna hanya
+ * menambah antrean di depan jalur ini. Cek Σ ≤ F dan penulisannya tidak bisa disalip tulis lain.
  * Respons = `BudgetsService.toDto` (F dan `overAllocated` dihitung di sana, `max(F, 0)`).
  */
 @Injectable()
@@ -161,9 +163,11 @@ export class AllocationsService {
   }
 
   /**
-   * Anggaran periode berjalan, dikunci untuk tulis. Urutan kunci: tulis per pengguna, lalu baris
-   * anggaran. Salin lazy periode baru (F02-5) terjadi di sini bila hari ini sudah melewati periode
-   * terakhir; `null` (belum pernah ada anggaran) → 404 `budgetNotFound`.
+   * Anggaran periode berjalan, dikunci untuk tulis. Urutan kunci: advisory tulis per pengguna
+   * (khusus jalur amplop), lalu baris anggaran `pessimistic_write`, yang juga dipakai
+   * `PUT /budgets/current` sehingga dua jalur itu saling serialisasi lewat baris ini. Salin lazy
+   * periode baru (F02-5) terjadi di sini bila hari ini sudah melewati periode terakhir; `null`
+   * (belum pernah ada anggaran) → 404 `budgetNotFound`.
    */
   private async lockCurrentBudget(
     manager: EntityManager,
