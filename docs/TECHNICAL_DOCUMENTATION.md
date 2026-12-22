@@ -782,42 +782,25 @@ Setiap tulis berjalan dalam satu `dataSource.transaction`: (1) `lockUserWrites(m
 ## 9. Selisih dokumentasi API (Scalar `/api/iqro`) vs kontrak
 
 ### 9.1 Sprint 1: vs kontrak §2 breakdown (S1-BE-9)
-Dokumen OpenAPI dihasilkan dari kode (`SwaggerModule.createDocument`) dan dibandingkan dengan kontrak §2 Sprint 1. **Semua 12 baris endpoint (15 operasi) ada dan perilakunya sesuai kontrak** (diuji e2e). Selisih di bawah hanya di **dokumentasi** Scalar, bukan perilaku runtime, kecuali dicatat lain. Kolom "Status": `diperbaiki` = sudah dibereskan di S1-BE-9; `terbuka` = file milik subtask lain/`src/common`, dilaporkan ke tech lead.
+Dokumen OpenAPI dihasilkan dari kode (`SwaggerModule.createDocument`) dan dibandingkan dengan kontrak §2 Sprint 1. **Semua 12 baris endpoint (15 operasi) ada dan perilakunya sesuai kontrak** (diuji e2e). Selisih di bawah hanya di **dokumentasi** Scalar (perilaku runtime sesuai kontrak, diuji e2e). Semuanya sudah diperbaiki di commit "fix(docs): betulkan skema OpenAPI S2" (hanya dekorator/skema, tanpa perubahan runtime); probe ulang pada server nyata: 0 selisih skema vs respons. Bentuk yang dibetulkan dijaga `test/app.e2e-spec.ts` (envelope sinkron, `string | null`, `oneOf` operasi, `nullable`, 401, kode error).
 
-| # | Selisih | Dampak | Status |
+| # | Selisih semula | Perbaikan | Status |
 | --- | --- | --- | --- |
-| 1 | `DELETE /me` belum ada di Scalar (baris #7 kontrak) | FE tidak punya acuan body/kode error | **diperbaiki**: terdokumentasi (`DeleteAccountDto`, 204/400/401 `reauthFailed`/429) |
-| 2 | `GET /categories` mewarisi `search`, `withDeleted`, `onlyDeleted` dari `QueryParameterDto`, sedangkan `GET /accounts` memakai `OmitType`: parameter hantu yang diterima lalu diabaikan `UserScopedService` | Bug nyata: `withDeleted=true`/`search` tidak berfungsi tetapi tidak ditolak | **diperbaiki**: `OmitType` seperti accounts; dikirim → 400 `whitelistValidation` (tes di `test/categories.e2e-spec.ts`) |
-| 3 | `orderBy` tanpa whitelist di skema: pola regex umum dan contoh `id:DESC,createdAt:ASC` (`id` tidak ada di whitelist `createdAt`/`name` → 400 `isIn`) | FE yang menyalin contoh mendapat 400 | terbuka (`src/common/dto/query-parameter.dto.ts`): contoh `createdAt:DESC`, deskripsi whitelist per rute |
-| 4 | `POST /auth/register` dan `POST /auth/login` tidak mendokumentasikan 400 (validasi); register juga tidak mendokumentasikan 409 `emailTaken`/`usernameTaken` (kontrak §2.3 #1–#2) | FE tidak melihat kode error di Scalar | terbuka (`auth.controller.ts`): tambah `ApiBadRequestResponse`, `ApiConflictResponse` |
-| 5 | Respons generik berlebihan pada rute accounts/categories (403, 415, 500, 429 dari `basicError()`; detail menambah 404/409, mis. `GET /categories/:id` mendokumentasikan 409) | Kebisingan; kode contoh (`throttled`, `required`, `duplicateError`) tidak cocok kode asli (`tooManyRequests`, `conflictError`) | `me`: **diperbaiki** (dokumentasi spesifik per rute). accounts/categories: terbuka (`src/common/swagger`) |
-| 6 | Skema envelope dan `meta` tidak bertipe: `{ data }` memakai `allOf: [{}, …]` kosong dan `meta` hanya `example` | Generator tipe/klien tidak mendapat tipe `meta`/error; `{page,totalPage,totalData}` hanya contoh | terbuka (`src/common/swagger`): beri `@ApiProperty` pada kelas respons dasar |
-| 7 | Format hilang: `email` tanpa `format: email`, `timezone` tanpa pola, `format: uuid`/`date-time` tidak konsisten | Dokumentasi kurang tepat; tidak memengaruhi validasi | `me`: `ResponseUserDto` sudah ber-`format`. DTO auth/accounts/categories: terbuka |
-| 8 | Kode error contoh di Scalar (`required`, `duplicateError`, `expiredCredential`/`invalidCredential`, `throttled`, `permissionDenied`) bukan kode katalog §2.5 | FE bisa memetakan kode yang tidak pernah dikirim | terbuka (`src/common/swagger/swagger-example.response.ts`) |
-| 9 | Temuan baru: `POST /accounts` dan `POST /categories` dengan access token akun yang sudah dihapus → 500 (bukan 401) | Perilaku runtime; rinci di §5.9 | **diperbaiki** (filter global memetakan FK `userId` → 401 `tokenInvalid`) |
-| 10 | Temuan baru: request tanpa body ke endpoint ber-DTO → 500 | Perilaku runtime | **diperbaiki** (`BaseValidationPipe`, tabel §3) |
+| 1 | `POST /sync/transactions` 200 berupa array telanjang; runtime `{ data: [...] }` | `ResponseSyncPushDto` (envelope `data`) di `@ApiOkResponse` | **diperbaiki** |
+| 2 | `toAccountId`/`categoryId` bertipe `object` (refleksi `string \| null`) di `ResponseTransactionDto` dan `TransactionInputDto` | `type: String` + `nullable` + `format: uuid` | **diperbaiki** |
+| 3 | `ResponseSyncResultDto.transaction` tanpa properti | sudah `ref` `ResponseTransactionDto` + `nullable` (muncul sebagai `allOf`) setelah #2 | **diperbaiki** |
+| 4 | `PushSyncDto.operations[]` `items: object` | `oneOf` `SyncUpsertOperationDto` / `SyncDeleteOperationDto` (kelas khusus dokumentasi `sync-operation-doc.dto.ts`; validasi runtime tetap tanpa `ValidateNested`, §8.6) | **diperbaiki** |
+| 5 | `GET /budgets/current` `data` tidak `nullable` | `DetailSwaggerExample(..., { nullable: true })` | **diperbaiki** |
+| 6 | 401 tak terdokumentasi di sync, `DELETE /goals/{id}`, `DELETE /accounts/{id}` | `UnauthorizedSwaggerExample()`. Contoh 401 global kini `notAuthenticated` dan `tokenInvalid` (sebelumnya kode contoh `expiredCredential`/`invalidCredential` yang tak pernah dikirim; menutup sebagian S1 #8) | **diperbaiki** |
+| 7 | Kode §3.7 tidak muncul di budgets, allocations, `PATCH /goals` | Parameter `ErrorNotes` pada `DetailSwaggerExample`/`CreateSwaggerExample`: kode masuk deskripsi 400/404/409 (pola `DELETE /accounts`) | **diperbaiki** |
+| 8 | Parameter path `id` tanpa `format: uuid` | `PathParameterDto`: `format: uuid` (semua rute `/:id`, termasuk S1) | **diperbaiki** |
+| 9 | Contoh `orderBy` `id:DESC,createdAt:ASC` | Contoh `createdAt:DESC` + deskripsi whitelist (menutup S1 #3 untuk contoh/deskripsi; pola regex umum tetap) | **diperbaiki** |
+| 10 | Deskripsi `overAllocated` "Σ jatah > F" | "Σ jatah > max(F, 0)" (selaras runtime, §8.5) | **diperbaiki** |
 
-Cara memeriksa ulang: bangun dokumen dengan `SwaggerModule.createDocument(app, new DocumentBuilder().addBearerAuth().build())` (lihat `main.ts`), atau buka `/api/iqro` pada `pnpm start:dev`.
-
-### 9.2 Sprint 2: vs kontrak §3 breakdown (S2-BE-10)
-Metode: `node dist/main` (aplikasi nyata, `AppModule` penuh, DB dev sendiri, port non-default). Scalar menanamkan dokumen OpenAPI di atribut `data-configuration` pada HTML `/api/iqro`; JSON diekstrak dari sana. Satu skrip uji sekali pakai (tidak di-commit) memanggil semua rute S2 pada server itu (akun baru → anggaran → jatah → pindah → target → akun → sinkron push/ulang/pull → hapus akun → `DELETE /me`), memvalidasi respons nyata terhadap skema OpenAPI (properti wajib/tak dikenal, tipe, `nullable`, enum, `uuid`), dan memeriksa status terdokumentasi. Kontrak (§3 breakdown) tidak diubah.
-
-**Cakupan: lengkap.** Kesebelas operasi S2 (#13–#22, #19 dua operasi) ada di Scalar dengan method, path, dan status sukses sesuai kontrak (200/201/204; `POST /sync/transactions` dan `POST …/allocations/move` 200, bukan 201). Seluruh bentuk `BudgetDto`, `GoalDto`, `AllocationDto`, `FixedItemDto`, `SyncPullMeta`, `AccountDto.balance` di skema = kontrak, dan respons nyata tidak punya properti di luar skema maupun sebaliknya. Semua rute S2 bertanda `bearer` dan dijaga tes `test/app.e2e-spec.ts`.
-
-Selisih di bawah hanya di **dokumentasi** Scalar (perilaku runtime sesuai kontrak, diuji e2e), kecuali dicatat lain. Status `terbuka` = file milik subtask lain/`src/common`, dilaporkan ke tech lead.
-
-| # | Selisih (Scalar vs kontrak/runtime) | Dampak | Status |
-| --- | --- | --- | --- |
-| 1 | `POST /sync/transactions` 200: skema berupa array telanjang `ResponseSyncResultDto[]`; runtime dan kontrak #21 = `{ data: SyncResultDto[] }` (probe: "bukan array (object)") | Klien yang dibangkitkan dari OpenAPI salah membaca respons sinkron | terbuka (`sync.controller.ts`, `@ApiOkResponse`: bungkus dengan envelope `data`) |
-| 2 | `ResponseTransactionDto.toAccountId` dan `categoryId` bertipe `object` (+ `format: uuid`, `nullable`); nilai nyata `string \| null` | Tipe klien hasil generate keliru (`object`) | terbuka (`response-transaction.dto.ts`: `type: 'string'`, `format: 'uuid'`, `nullable: true`) |
-| 3 | `ResponseSyncResultDto.transaction` bertipe `object` tanpa properti (kontrak: `TransactionDto \| null`) | Bentuk baris server di hasil sinkron tak terdokumentasi | terbuka (`$ref` ke `ResponseTransactionDto` + `nullable`) |
-| 4 | `PushSyncDto.operations[]` `items: object` tanpa skema: dua bentuk `SyncOperation` (`data` penuh atau `deleted: true`, `baseVersion`) tidak ada di Scalar (kontrak §3.2) | Bentuk operasi hanya bisa dibaca di §8.4 dan `interfaces/sync-operation.interface.ts`. Sengaja tanpa `ValidateNested` (§8.6), jadi cukup dokumentasi (`oneOf`) | terbuka |
-| 5 | `GET /budgets/current` 200: `data` tidak `nullable`; runtime `{data: null}` sebelum anggaran pertama (kontrak #13) | Klien hasil generate menganggap `data` selalu ada | terbuka (`budgets.controller.ts`/`DetailSwaggerExample`) |
-| 6 | Status 401 tidak terdokumentasi di `GET`/`POST /sync/transactions`, `DELETE /goals/{id}`, `DELETE /accounts/{id}`, padahal dikirim guard (probe: "status tidak terdokumentasi") | FE tidak melihat `notAuthenticated`/`tokenInvalid` di rute itu | terbuka |
-| 7 | Respons 400/404/409 pada `budgets`, `allocations`, `PATCH /goals/{id}` hanya "Bad Request"/"Not Found"/"Conflict" generik dari `basicError()`; kode §3.7 (`budgetNotFound`, `incomeRequired`, `allocationExceedsFund`, `allocationInsufficient`, `allocationSameCategory`, `categoryNotFlexible`, `fixedItemCategoryInvalid`, `savedAmountNotAllowed`) tidak muncul. Kode hanya disebut di ringkasan operasi `POST`/`PATCH /goals`, `DELETE /accounts`, `DELETE /goals`, dan deskripsi sinkron | FE memetakan kode dari kontrak/TECH DOC, bukan Scalar | terbuka (perpanjangan S1 #5/#8) |
-| 8 | Parameter path `id` (`/accounts/{id}`, `/categories/{id}`, `/goals/{id}`) bertipe `string` tanpa `format: uuid`; `categoryId` pada `PUT …/allocations/{categoryId}` sudah ber-`format` | Tidak konsisten; validasi runtime tetap UUID (400) | terbuka |
-| 9 | `GET /goals` `orderBy` contoh `id:DESC,createdAt:ASC`, padahal whitelist `createdAt`/`name` (`id` → 400 `isIn`) | Sama dengan S1 #3 | terbuka (`query-parameter.dto.ts`) |
-| 10 | Deskripsi `BudgetDto.overAllocated` "Σ jatah > F" (kontrak sama); perilaku nyata `allocationTotal > max(F, 0)` | Lihat tabel di bawah | sah, tercatat di §8.5 |
+**Sisa yang disengaja:**
+- Bagian dari S1 #5/#6/#7/#8 yang bersifat umum tetap terbuka: respons generik berlebihan (403/415/500 dari `basicError()`), envelope `{data}`/`meta` tanpa tipe (`allOf: [{}, …]`), kode contoh bawaan helper untuk 400/409 (`required`, `duplicateError`, `throttled`) yang bukan kode katalog. Kode katalog yang sebenarnya kini ada di **deskripsi** respons rute S2, bukan di contoh skema.
+- `transaction` di `ResponseSyncResultDto` memakai `type: object` + `allOf` (bentuk yang dihasilkan `@nestjs/swagger` untuk `nullable` + kelas); setara `TransactionDto | null`.
+- Pola regex `orderBy` tetap umum (whitelist per rute hanya di deskripsi).
 
 **Selisih perilaku yang sah (kode nyata benar; sudah ada di §8, dikumpulkan di sini sebagai satu daftar untuk FE):**
 
@@ -831,4 +814,4 @@ Selisih di bawah hanya di **dokumentasi** Scalar (perilaku runtime sesuai kontra
 | `PATCH /goals/{id}` `isPrimary?: true` | `isPrimary: false` → 400 `isIn` | §8.8 |
 | `detail` galat | Sebagian `detail` berbahasa Inggris (mis. `allocationExceedsFund`: "Total allocations would exceed the flexible fund.", pesan class-validator); kode (`code`) tetap kunci pemetaan FE, bukan `detail` | §3 (D-14) |
 
-Cara memeriksa ulang: sama seperti §9.1; untuk rute terlindungi tes `test/app.e2e-spec.ts` memeriksa daftar rute ↔ dokumen OpenAPI.
+Cara memeriksa ulang: sama seperti §9.1; `test/app.e2e-spec.ts` memeriksa daftar rute ↔ dokumen OpenAPI dan bentuk skema S2 di atas.
