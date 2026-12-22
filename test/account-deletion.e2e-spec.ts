@@ -51,6 +51,8 @@ const OWNED_TABLES = [
   'budget_fixed_items',
   'category_allocations',
   'goals',
+  'daily_snapshots',
+  'recurring_rules',
 ] as const;
 
 type OwnedTable = (typeof OWNED_TABLES)[number];
@@ -83,6 +85,9 @@ const SEEDED: Rows = {
   budget_fixed_items: 1,
   category_allocations: 1,
   goals: 2,
+  // S3: cascade kedua tabel dibuktikan `test/sprint3-schema.e2e-spec.ts`; penyemaian di sini menyusul (S3-BE-8).
+  daily_snapshots: 0,
+  recurring_rules: 0,
 };
 
 const EMPTY: Rows = Object.fromEntries(

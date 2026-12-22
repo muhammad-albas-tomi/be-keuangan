@@ -698,12 +698,7 @@ describe('TransactionWriter dan flexibleSpent (e2e)', () => {
       ],
       ['note > 200', { note: 'x'.repeat(201) }, 'note', 'maxLength'],
       ['type tidak dikenal', { type: 'refund' }, 'type', 'isIn'],
-      [
-        'source recurring (belum ada)',
-        { source: 'recurring' },
-        'source',
-        'isIn',
-      ],
+      ['source tidak dikenal', { source: 'imported' }, 'source', 'isIn'],
       [
         'properti asing userId',
         { userId: randomUUID() },

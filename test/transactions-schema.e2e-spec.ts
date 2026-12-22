@@ -98,7 +98,7 @@ describe('Skema transaksi (e2e)', () => {
       [
         'source di luar daftar',
         'CHK_transactions_source',
-        { source: 'recurring' as TransactionSource },
+        { source: 'imported' as TransactionSource, categoryId: randomUUID() },
       ],
       [
         'transfer tanpa akun tujuan',

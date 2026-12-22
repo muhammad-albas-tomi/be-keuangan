@@ -66,10 +66,10 @@ const sqlList = (values: readonly string[]) =>
   'CHK_transactions_transfer_shape',
   `"type" <> 'transfer' OR ("categoryId" IS NULL AND "source" = 'manual')`,
 )
-// pengeluaran manual wajib berkategori (D-09)
+// pengeluaran selain penyesuaian (manual maupun recurring) wajib berkategori (D-09, kontrak S3 §6)
 @Check(
   'CHK_transactions_expense_category',
-  `"type" <> 'expense' OR "source" <> 'manual' OR "categoryId" IS NOT NULL`,
+  `"type" <> 'expense' OR "source" = 'adjustment' OR "categoryId" IS NOT NULL`,
 )
 // pemasukan tanpa kategori: semua kategori bertipe pengeluaran (K-8, D-29)
 @Check(

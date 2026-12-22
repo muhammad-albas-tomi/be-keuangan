@@ -16,6 +16,11 @@ export const USERS_USERNAME_UNIQUE = 'UQ_users_username';
   `"username" ~ '${USERNAME_PATTERN.source}'`,
 )
 @Check('CHK_users_period_start_day', `"periodStartDay" BETWEEN 1 AND 31`)
+// Zona waktu tertunda (D-06, kontrak S3 §5): keduanya null atau keduanya terisi.
+@Check(
+  'CHK_users_pending_timezone',
+  `("pendingTimezone" IS NULL) = ("pendingTimezoneEffectiveOn" IS NULL)`,
+)
 export class User extends BaseEntity {
   /** Disimpan lowercase (CHECK), sehingga unik secara case-insensitive. */
   @Column({ type: 'varchar', length: 254 })
@@ -39,4 +44,12 @@ export class User extends BaseEntity {
   /** Tanggal mulai periode anggaran 1..31 (D-06). */
   @Column({ type: 'smallint', default: 1 })
   periodStartDay: number;
+
+  /** Zona waktu IANA baru yang menunggu diterapkan worker (D-06: berlaku mulai besok). */
+  @Column({ type: 'varchar', length: 64, nullable: true })
+  pendingTimezone: string | null;
+
+  /** Tanggal lokal `YYYY-MM-DD` mulai berlakunya `pendingTimezone` (besok menurut zona saat diminta). */
+  @Column({ type: 'date', nullable: true })
+  pendingTimezoneEffectiveOn: string | null;
 }
