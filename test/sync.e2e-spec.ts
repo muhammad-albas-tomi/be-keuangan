@@ -965,6 +965,30 @@ describe('Sinkron transaksi F05-6 (e2e)', () => {
       await request(http).get('/api/v1/sync/transactions').expect(401);
     });
 
+    it('FK lain pada receipt (transactionId) tetap 500, bukan 401 tokenInvalid, dan tidak meninggalkan receipt', async () => {
+      const { user, auth, create } = await seed();
+      const operation = create();
+      const apply = jest.spyOn(writer, 'apply').mockResolvedValueOnce({
+        status: 'created',
+        transaction: { id: randomUUID() } as Transaction,
+        errors: null,
+      });
+
+      try {
+        const response = await push(auth, [operation]).expect(500);
+
+        expect(errorsOf(response)).toEqual([
+          expect.objectContaining({ code: 'internalServerError' }),
+        ]);
+      } finally {
+        apply.mockRestore();
+      }
+      expect(await countReceipts(user.id)).toBe(0);
+      // Tidak ada receipt yang tersangkut: operasi yang sama diproses normal pada percobaan berikutnya.
+      const [retry] = await pushOk(auth, [operation]);
+      expect(retry.status).toBe('created');
+    });
+
     it('token milik pengguna yang sudah dihapus → 401 (bukan 500), termasuk untuk operasi rusak yang akan menyimpan receipt', async () => {
       const ghost = {
         id: randomUUID(),

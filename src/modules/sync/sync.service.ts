@@ -1,12 +1,11 @@
 import { Injectable } from '@nestjs/common';
 import { isUUID } from 'class-validator';
 import { BaseExceptionResponse } from 'src/common/bases/base.response';
-import { UnauthorizedException } from 'src/common/bases/exceptions/templates/unauthorized.exception';
 import { lockUserWrites } from 'src/common/database/user-lock';
 import { Transaction } from 'src/modules/transactions/entities/transaction.entity';
 import { TransactionWriter } from 'src/modules/transactions/transaction-writer.service';
 import { isPlainObject } from 'src/modules/transactions/validation';
-import { DataSource, EntityManager, QueryFailedError } from 'typeorm';
+import { DataSource, EntityManager } from 'typeorm';
 import { SyncReceipt, SyncStatus } from './entities/sync-receipt.entity';
 
 /** Hasil satu operasi untuk lapisan HTTP (controller memetakannya ke `SyncResultDto`). */
@@ -109,7 +108,10 @@ export class SyncService {
         operation,
       );
       if (receiptKey) {
-        await this.saveReceipt(manager, {
+        // Galat DB (termasuk 23503) tidak ditangkap di sini: FK `userId` (akun terhapus, D-20)
+        // dipetakan ke 401 `tokenInvalid` oleh `AllExceptionFilter` (`isMissingUserForeignKey`),
+        // FK lain tetap 500.
+        await manager.insert(SyncReceipt, {
           userId,
           clientId: receiptKey,
           transactionId: transaction?.id ?? null,
@@ -149,29 +151,5 @@ export class SyncService {
       transaction,
       errors: receipt.status === 'rejected' ? receipt.errors : null,
     };
-  }
-
-  private async saveReceipt(
-    manager: EntityManager,
-    receipt: Pick<
-      SyncReceipt,
-      'userId' | 'clientId' | 'transactionId' | 'status' | 'errors'
-    >,
-  ): Promise<void> {
-    try {
-      await manager.insert(SyncReceipt, receipt);
-    } catch (thrown) {
-      // Token masih berlaku setelah akun dihapus (D-20): FK `userId` menolak receipt.
-      if (
-        thrown instanceof QueryFailedError &&
-        (thrown as unknown as { code?: string }).code === '23503'
-      ) {
-        throw new UnauthorizedException(
-          'tokenInvalid',
-          'Access token is invalid or expired.',
-        );
-      }
-      throw thrown;
-    }
   }
 }
