@@ -344,6 +344,7 @@ Pengguna menyetujui kontrak `docs/contracts/sprint4.md` (termasuk revisi lead: m
 - `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` (rahasia), `VAPID_SUBJECT`: ketiganya diisi bersama atau dikosongkan bersama; selain itu API gagal start dengan pesan yang menyebut variabel yang kosong. Kosong semua = Web Push mati, aplikasi lain normal (`GET /push/config` → `null`, langganan → 503 `pushNotConfigured`, langkah notifikasi worker dilewati).
 - Validasi bentuk: kunci base64url 87/43 karakter (keluaran `web-push generate-vapid-keys`), subjek `mailto:` atau `https://`. Pesan validasi tidak pernah memuat nilai env; kunci privat tidak boleh masuk log, respons, atau repo.
 - Kunci dev lokal dibuat engineer di `.env` (ter-ignore). Kunci produksi dibuat dan disimpan pemilik proyek di env deploy (T-5). Mengganti pasangan kunci memutus semua langganan lama.
+- `POST /me/notifications/test` memeriksa VAPID dulu (503 `pushNotConfigured`), baru langganan (409 `noPushSubscription`). `POST /me/push-subscriptions` memeriksa VAPID setelah validasi body (body tidak valid → 400 walau VAPID kosong).
 
 ### D-54 — Penangan push di service worker lewat `importScripts` (K-S4-2a; BERLAKU)
 FE tetap `generateSW`; penangan `push` dan `notificationclick` di berkas statis `public/push-handler.js` yang dimuat `workbox.importScripts`. Precache dan alur pembaruan (A-8) tidak berubah. `notificationclick` hanya membuka `url` sesama origin.
@@ -351,11 +352,14 @@ FE tetap `generateSW`; penangan `push` dan `notificationclick` di berkas statis 
 ### D-55 — Pemicu peringatan 80%/100% oleh worker polling (K-S4-3a; BERLAKU)
 - Tidak ada hook di jalur tulis transaksi. Tiap tick, kandidat = pengguna berlangganan dengan transaksi yang `updatedAt`-nya ≤ 10 menit (indeks baru `transactions(userId, updatedAt)`); status hari ini dihitung live sama dengan `GET /daily-limit`. Keterlambatan ≤ 5 menit diterima; sinkron offline yang datang telat tetap memicu.
 - Satu kali per jenis per hari lokal; bila 100% tercapai tanpa 80% pernah terkirim, hanya `limit100` dikirim dan `limit80` ditandai terkirim.
+- "Transaksi berubah ≤ 10 menit" termasuk transaksi yang dihapus (tombstone `updatedAt` ikut bergeser).
+- `limit100` dimatikan tetapi `limit80` aktif: saat batas terlewati, 80% tetap dikirim (sekali). `limit100` yang terkirim selalu ikut menandai `limit80` hari itu.
 
 ### D-56 — Hari yang dilacak: `users.trackingStartOn` (K-S4-6a; BERLAKU, menutup D-47)
 - `trackingStartOn` = tanggal lokal (zona efektif) saat `income` pertama kali terisi pada anggaran mana pun; sekali terisi tidak berubah. Diisi `PUT /budgets/current` (dan penyalinan periode bila baris pertama langsung berpemasukan).
 - Batas bawah `date ≥ trackingStartOn` dipakai **semua** pembaca dan pembuat snapshot: `generateMissing`, `GET /daily-limit?date=` (di bawah batas → 404 `snapshotNotFound`), laporan (`days`), aturan saran R01. `null` = tidak ada snapshot yang dibuat maupun dibaca.
 - Migrasi `CreateSprint4` hanya mengisi `trackingStartOn` pengguna yang sudah punya anggaran ber-`income` (= `periodStart` terawal anggaran itu). **Tidak ada baris yang dihapus**: snapshot lama hasil pengisian mundur D-47 tetap di tabel tetapi tidak dibaca, sehingga `down` aman dan perilaku yang terlihat pengguna sama dengan bila snapshot itu dihapus.
+- "`income` terisi" = bukan `null` (`0` dihitung terisi); `PUT` tanpa `income` atau dengan `income: null` tidak mengisi. Kolom diisi lewat `UPDATE … WHERE "trackingStartOn" IS NULL` di transaksi penulisan anggaran yang sama, jadi PUT yang ditolak tidak mengisi dan dua PUT serentak tidak saling menimpa.
 
 ### D-57 — REST `/transactions` dan `GET /dashboard` tidak dibuat (K-S4-5a; BERLAKU, PENGECUALIAN PRD §10)
 `GET/POST/PATCH/DELETE /transactions` dan `GET /dashboard` dari PRD §10 tidak dibuat. Tidak ada pemakai: FE offline-first membaca cermin lokal (D-36), laporan dan CSV menarik langsung dari tabel, ringkasan malam memakai fungsi internal yang sama dengan `GET /daily-limit`. Mengurangi permukaan API dan dua kontrak yang harus dijaga. Menutup penundaan "ke Sprint 4" di D-36.
@@ -364,21 +368,57 @@ FE tetap `generateSW`; penangan `push` dan `notificationclick` di berkas statis 
 - Rumus dan pesan sesuai kontrak S4 §4.1 (fungsi murni di BE; FE tidak menghitung saran). Maks 2 saran per hari lokal, aturan yang sama tidak dibuat ulang dalam 3 hari, prioritas R05, R01, R03, R04, R02. Semua butuh `income` terisi.
 - Evaluasi: sekali per hari lokal setelah snapshot (tick pertama ≥ 00:10 lokal), sekali lagi ≥ 18:00 lokal (R02), dan setelah transaksi besar (`updatedAt` ≤ 10 menit dan `amount·2 > limit`). Idempoten lewat unik `advice_log(userId, ruleCode, shownOn)`.
 - Umpan balik `helpful|not_helpful` tersimpan di `advice_log` dan dapat ditimpa. Ambang disetel ulang setelah uji coba (PRD §12).
+- "Transaksi besar" = pengeluaran fleksibel yang berubah ≤ 10 menit dengan `amount·2 > limit` hari ini; `occurredOn`-nya tidak harus hari ini (kontrak tidak membatasi tanggal).
+- Penanda slot pagi/sore yang sudah dievaluasi disimpan di memori proses, bukan tabel (tanpa perubahan skema). Restart proses = slot hari itu dievaluasi ulang; aman karena idempoten lewat `advice_log`.
 
 ### D-59 — Notifikasi at-most-once: klaim log sebelum kirim (K-S4-8a; BERLAKU)
 Setiap notifikasi terjadwal diklaim dulu (`INSERT … ON CONFLICT ("userId", "kind", "refKey") DO NOTHING` di `notification_log`), baru dikirim. Kegagalan kirim dicatat dan **tidak diulang**; respons 404/410 menghapus langganan. Mencegah spam saat layanan push atau worker bermasalah; harga yang diterima: notifikasi bisa hilang sesekali.
+- Penghapusan karena 404/410 hanya berlaku bila versi baris (`xmin`) masih sama dengan saat dibaca: balasan yang terlambat tidak menghapus langganan yang baru saja didaftarkan ulang atau berpindah pemilik.
 
 ### D-60 — "Tabungan tercapai" di laporan (K-S4-7a; BERLAKU)
 `savings.achieved = min(target, max(0, income − fixedTotal − flexibleSpent))`: sisa pemasukan setelah tagihan tetap dan belanja fleksibel, dibatasi target. Bukan saldo tabungan nyata (tidak ada transaksi setoran). Periode berjalan = angka sementara (belanja s/d hari ini), final saat `isComplete`.
 
 ### D-61 — Keputusan kecil Sprint 4 yang mengubah perilaku (A-S4; BERLAKU)
-- **A-S4-1** Endpoint langganan push hanya `https`, port 443, tanpa kredensial URL, host berakhiran daftar layanan push di kode (FCM, Mozilla, Windows, Apple); selain itu 400 `pushEndpointNotAllowed` (cegah SSRF).
-- **A-S4-2** Endpoint unik global; mendaftarkan endpoint milik pengguna lain memindahkannya ke pendaftar terakhir. Maks 10 langganan per pengguna, yang tertua dihapus.
-- **A-S4-3** TTL 6 jam, urgency `normal`; ringkasan malam hanya dalam 3 jam sejak `summaryHour`; pengingat tagihan 08:00–12:00 lokal, satu notifikasi per hari (maks 3 butir), tidak diulang per `ruleId:dueOn`.
+- **A-S4-1** Endpoint langganan push hanya `https`, port 443, tanpa kredensial URL, host berakhiran daftar layanan push di kode (FCM, Mozilla, Windows, Apple); selain itu 400 `pushEndpointNotAllowed` (cegah SSRF). Endpoint dikanonikkan (`new URL(...).href`) sebelum diperiksa dan disimpan, supaya host yang diperiksa sama dengan host yang dihubungi `web-push`; akibatnya `https://host:443/x` disimpan dan dikembalikan sebagai `https://host/x`.
+- **A-S4-2** Endpoint unik global; mendaftarkan endpoint milik pengguna lain memindahkannya ke pendaftar terakhir. Maks 10 langganan per pengguna. "Yang tertua" = paling lama tidak didaftarkan ulang (`updatedAt`, bukan `createdAt`), sehingga perangkat aktif yang mendaftar ulang tidak tergusur; langganan yang baru didaftarkan tidak pernah ikut terhapus.
+- **A-S4-3** TTL 6 jam, urgency `normal`; ringkasan malam hanya dalam 3 jam sejak `summaryHour`; pengingat tagihan 08:00–12:00 lokal, satu notifikasi per hari (maks 3 butir), tidak diulang per `ruleId:dueOn`. "Satu per hari" dijamin kunci advisory transaksi per pengguna di sekitar cek + klaim, bukan baris penanda, sehingga `refKey` pengingat tetap hanya `ruleId:dueOn` (kontrak §9).
 - **A-S4-4** Laporan dan ekspor hanya online. CSV: BOM UTF-8, `\r\n`, awalan `'` untuk sel berawalan `= + - @ tab CR`, maks 50.000 baris dan 366 hari.
 - **A-S4-5** Saran dan pengaturan notifikasi tidak dibaca offline.
-- **A-S4-6** Pembersihan harian ditambah: `notification_log.sentOn` > 60 hari, `advice_log.shownOn` > 180 hari.
+- **A-S4-6** Pembersihan harian ditambah: `notification_log.sentOn` > 60 hari, `advice_log.shownOn` > 180 hari. Batasnya dihitung dari tanggal UTC saat pembersihan (03:00 UTC), bukan tanggal lokal tiap pengguna: selisih ≤ 1 hari tidak berarti untuk retensi sepanjang ini, dan satu `DELETE` per batch cukup.
 - **A-S4-7** Pengguna tanpa `income` tidak mendapat saran maupun notifikasi.
+
+Keputusan pelaksanaan Sprint 4 di bawah diambil saat implementasi dan integrasi (S4-BE-2..BE-8), tidak mengubah bentuk kontrak; rinciannya di TECHNICAL_DOCUMENTATION §8.12–§8.15.
+
+### D-62 — R04: pasangan tagihan ganda dihitung dengan nominal terbesar, tagihan yang sudah dicatat dilewati (S4-BE-4; BERLAKU, merinci D-58)
+- Kontrak S4 §4.1 hanya menyatakan satu tagihan tidak dihitung ganda bila ada sebagai aturan berulang dan butir `budget_fixed_items`. Pasangan = tanggal jatuh tempo sama, lalu nama ternormalisasi sama (didahulukan) atau kategori + nominal sama, satu-lawan-satu. Pasangan dihitung **sekali dengan nominal terbesar**: "Siapkan Rp X" lebih aman bila berlebih daripada kurang.
+- Pada hari jatuh tempo, langkah transaksi berulang (sebelum saran) sudah memproses kemunculan hari ini. Tagihan yang sudah dicatat worker (`lastRunOn` = hari ini dan `lastError = null`) **tidak disiapkan lagi**, termasuk butir tetap pasangannya. Kemunculan yang ditolak writer (`lastError` terisi) tetap dihitung sekali. Semua tagihan di jendela sudah tercatat → tidak ada R04.
+- Batasan: hanya kemunculan terakhir (`lastRunOn`) yang bisa dibedakan. Cukup, karena jendela R04 mulai hari ini dan kemunculan yang diproses selalu ≤ hari ini. Aturan yang dihapus setelah berjalan tidak meninggalkan jejak, jadi butir tetap pasangannya kembali dihitung.
+
+### D-63 — Satu ekspor CSV memegang satu koneksi DB selama unduhan (S4-BE-5; BERLAKU, merinci A-S4-4)
+- Ekspor berjalan di satu `QueryRunner` dengan transaksi `REPEATABLE READ READ ONLY`: hitungan batas 50.000 baris dan semua halaman keyset (1.000 baris) membaca snapshot data yang sama walau pengguna menyinkronkan transaksi selama unduhan.
+- Alternatif yang tidak dipilih: (a) melepas koneksi antar halaman. Transaksi yang tanggalnya diubah di tengah unduhan bisa muncul dua kali atau hilang, dan hitungan batas bisa berbeda dari isi berkas. (b) Menampung seluruh berkas di memori lalu mengirimnya. Sampai 50.000 baris per unduhan tertahan di memori proses, tanpa streaming.
+- Pengaman: batas waktu `drain` per potong (30 detik). Klien yang berhenti membaca diputus dan koneksinya dikembalikan; unduhan lambat yang masih bergerak tidak diputus. Klien putus → pembacaan berhenti dan koneksi dikembalikan.
+- Sisa risiko: jumlah ekspor serentak per pengguna belum dibatasi. Beberapa unduhan serentak yang masih bergerak masing-masing memegang satu koneksi pool (bawaan 10) dan bisa menghabiskannya. Masuk tinjauan keamanan akhir sprint.
+
+### D-64 — Judul dan tujuan notifikasi terjadwal (S4-BE-6; BERLAKU, melengkapi kontrak S4 §2.1, §3)
+Kontrak hanya menetapkan isi (`body`). Judul, `tag`, dan `url`:
+
+| Jenis | Judul | `tag` | `url` |
+| --- | --- | --- | --- |
+| `limit80` | Batas harian hampir habis | `limit-<tanggal>` | `/` |
+| `limit100` | Batas harian terlewati | `limit-<tanggal>` (menggantikan 80% di perangkat) | `/` |
+| `dailySummary` | Ringkasan hari ini | `summary-<tanggal>` | `/` |
+| `billReminder` | Pengingat tagihan | `bills-<tanggal>` | `/recurring` |
+
+`<tanggal>` = tanggal lokal pengguna. Pengingat tagihan menyebut maks 3 butir dipisah koma, sisanya " dan N tagihan lainnya". Notifikasi uji (`test`): "Notifikasi uji", tag `test`, url `/`.
+
+### D-65 — Kategori fleksibel berjatah tanpa belanja tetap tampil di laporan (S4-BE-5; BERLAKU, merinci kontrak S4 §5)
+`expenseByCategory` memuat kategori fleksibel yang punya jatah periode itu walau belanjanya 0 (`amount: 0`, `allocated` terisi), agar daftar "bar dan jatah" laporan lengkap. Kategori yang kini bertipe tetap tidak dimuat tanpa belanja. Kategori yang diarsip tetap muncul bila punya belanja atau jatah.
+
+### D-66 — Keputusan kecil pelaksanaan Sprint 4 (BERLAKU)
+- Ekspor: bila hanya salah satu `from`/`to` diisi, yang lain mengikuti batas periode anggaran berjalan (tanpa anggaran: periode alami dari `periodStartDay`); lalu aturan `dateRangeInvalid` berlaku seperti biasa.
+- Laporan periode berjalan membatasi seluruh `expenseByCategory` (tetap maupun fleksibel) s/d hari ini, sama dengan `flexibleSpent`; transaksi bertanggal besok (toleransi A-22) belum dihitung.
+- `GET /reports/monthly` tanpa `periodStart` dan tanpa anggaran ber-`income` → 404 `budgetNotFound`. Laporan tidak pernah membuat anggaran (beda dengan `GET /budgets/current`).
 
 ## J. Masih terbuka (butuh input)
 
