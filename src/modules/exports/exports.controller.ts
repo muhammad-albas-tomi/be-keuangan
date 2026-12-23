@@ -1,0 +1,51 @@
+import { Controller, Get, Query, Res, UseGuards } from '@nestjs/common';
+import {
+  ApiBadRequestResponse,
+  ApiBearerAuth,
+  ApiOperation,
+  ApiProduces,
+  ApiTags,
+} from '@nestjs/swagger';
+import type { Response } from 'express';
+import { UnauthorizedSwaggerExample } from 'src/common/swagger/swagger-example.response';
+import { CurrentUser } from '../auth/decorators/current-user.decorator';
+import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { FilteringExportsDto } from './dto/filtering-exports.dto';
+import { ExportsService } from './exports.service';
+
+/** Ekspor (F10-6), kontrak S4 §6 #40. `userId` selalu dari token. */
+@Controller('exports')
+@ApiTags('Exports')
+@ApiBearerAuth()
+@UseGuards(JwtAuthGuard)
+export class ExportsController {
+  constructor(private readonly exportsService: ExportsService) {}
+
+  @Get('transactions.csv')
+  @ApiOperation({
+    summary:
+      'Transaksi tidak terhapus dengan `occurredOn` di [from, to] sebagai CSV (BOM UTF-8, CRLF), urut occurredOn, occurredAt, id. Default rentang = periode berjalan',
+  })
+  @ApiProduces('text/csv')
+  @UnauthorizedSwaggerExample()
+  @ApiBadRequestResponse({
+    description:
+      '`dateRangeInvalid` (`attr: to`, `to` < `from` atau > 366 hari inklusif); `exportTooLarge` (> 50.000 baris); validasi `from`/`to` (`isDateString`/`matches`)',
+  })
+  async transactionsCsv(
+    @CurrentUser('id') userId: string,
+    @Query() query: FilteringExportsDto,
+    @Res() res: Response,
+  ): Promise<void> {
+    await this.exportsService.exportTransactions(
+      userId,
+      query,
+      ({ from, to }) =>
+        res.status(200).set({
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': `attachment; filename="transaksi-${from}-${to}.csv"`,
+          'Cache-Control': 'no-store',
+        }),
+    );
+  }
+}
