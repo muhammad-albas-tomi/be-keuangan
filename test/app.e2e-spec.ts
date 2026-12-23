@@ -273,7 +273,7 @@ describe('AppModule (smoke e2e)', () => {
     }
 
     // Kode error §3.7 disebut di deskripsi rute anggaran, amplop, dan target.
-    const mentions = (...codes: string[]): unknown => {
+    const mentions = (...codes: string[]): object => {
       const pattern: unknown = expect.stringMatching(
         new RegExp(codes.join('.*')),
       );

@@ -3,11 +3,14 @@ import { NestExpressApplication } from '@nestjs/platform-express';
 import { ThrottlerStorage, ThrottlerStorageService } from '@nestjs/throttler';
 import { randomUUID } from 'node:crypto';
 import { AccountsModule } from 'src/modules/accounts/accounts.module';
+import { AdviceFeedback } from 'src/modules/advice/enums/advice-feedback.enum';
+import { AdviceRuleCode } from 'src/modules/advice/enums/advice-rule-code.enum';
 import { AuthModule } from 'src/modules/auth/auth.module';
 import { CategoriesModule } from 'src/modules/categories/categories.module';
 import { DEFAULT_CATEGORIES } from 'src/modules/categories/categories.service';
 import { Categories } from 'src/modules/categories/entities/categories.entity';
 import { GoalType } from 'src/modules/goals/enums/goal-type.enum';
+import { NotificationKind } from 'src/modules/notifications/enums/notification-kind.enum';
 import { RecurringRuleType } from 'src/modules/recurring/enums/recurring-rule-type.enum';
 import { SyncReceipt } from 'src/modules/sync/entities/sync-receipt.entity';
 import { TransactionSource } from 'src/modules/transactions/enums/transaction-source.enum';
@@ -31,6 +34,11 @@ import {
   createDailySnapshot,
   createRecurringRule,
 } from './utils/sprint3-factories';
+import {
+  createAdviceLog,
+  createNotificationLog,
+  createPushSubscription,
+} from './utils/sprint4-factories';
 
 interface ErrorBody {
   type: string;
@@ -83,8 +91,9 @@ interface Actor {
  * `loginAgain` menambah satu). S2: akun kedua; lima transaksi (pengeluaran, pemasukan, transfer,
  * penyesuaian, satu tombstone); tiga receipt sinkron; satu anggaran dengan satu tagihan tetap dan
  * satu jatah; dua target (tabungan utama dan batas belanja yang diarsip). S3: dua snapshot harian,
- * dua aturan berulang (aktif dan dijeda), satu transaksi `recurring` hasil aturan. S4: saran,
- * langganan push, dan log notifikasi terdaftar dengan semaian 0 (disemai di integrasi BE-8).
+ * dua aturan berulang (aktif dan dijeda), satu transaksi `recurring` hasil aturan. S4: dua saran
+ * (satu berumpan balik), dua langganan push (dua perangkat), dua log notifikasi (peringatan batas
+ * dan pengingat tagihan ber-`refKey` `ruleId:dueOn` aturan pengguna).
  * Akun/kategori yang dirujuk transaksi, tagihan, jatah, dan aturan berulang memakai FK `NO ACTION`
  * (D-30): `DELETE /me` tetap harus menghapus semuanya dalam satu `DELETE FROM users` (B5).
  */
@@ -101,10 +110,17 @@ const SEEDED: Rows = {
   goals: 2,
   daily_snapshots: 2,
   recurring_rules: 2,
-  advice_log: 0,
-  push_subscriptions: 0,
-  notification_log: 0,
+  advice_log: 2,
+  push_subscriptions: 2,
+  notification_log: 2,
 };
+
+/** Tabel S4 yang barisnya dibandingkan per id untuk pengguna yang tidak menghapus akun. */
+const SPRINT4_TABLES = [
+  'advice_log',
+  'push_subscriptions',
+  'notification_log',
+] as const;
 
 const EMPTY: Rows = Object.fromEntries(
   OWNED_TABLES.map((table) => [table, 0]),
@@ -170,6 +186,7 @@ describe('Hapus akun DELETE /me (e2e)', () => {
     await seedLedger(data.user.id, created.id);
     await seedPlanning(data.user.id);
     await seedSprint3(data.user.id, created.id);
+    await seedSprint4(data.user.id);
 
     return {
       id: data.user.id,
@@ -291,6 +308,55 @@ describe('Hapus akun DELETE /me (e2e)', () => {
     });
   }
 
+  /**
+   * Baris S4 nyata (factory `sprint4-factories`): saran R02 tanpa umpan balik dan R05 dengan umpan
+   * balik, langganan push dua perangkat (endpoint FCM dan Mozilla), log peringatan batas dan
+   * pengingat tagihan untuk aturan berulang aktif pengguna.
+   */
+  async function seedSprint4(userId: string): Promise<void> {
+    await createAdviceLog(ds, { userId });
+    await createAdviceLog(ds, {
+      userId,
+      ruleCode: AdviceRuleCode.R05,
+      message:
+        'Amplop Makan sudah habis. Pindahkan jatah atau tahan pengeluaran kategori ini.',
+      amount: 750_000,
+      feedback: AdviceFeedback.HELPFUL,
+      feedbackAt: new Date(),
+    });
+    await createPushSubscription(ds, { userId });
+    await createPushSubscription(ds, {
+      userId,
+      endpoint: `https://updates.push.services.mozilla.com/wpush/v2/${randomUUID()}`,
+      userAgent: 'Firefox',
+    });
+    const [rule] = await ds.query<{ id: string }[]>(
+      `SELECT "id" FROM "recurring_rules" WHERE "userId" = $1 AND "pausedAt" IS NULL`,
+      [userId],
+    );
+    await createNotificationLog(ds, { userId });
+    await createNotificationLog(ds, {
+      userId,
+      kind: NotificationKind.BILL_REMINDER,
+      refKey: `${rule.id}:2027-01-02`,
+    });
+  }
+
+  /** Id baris S4 milik `userId` per tabel, untuk memastikan baris pengguna lain tidak tersentuh. */
+  async function sprint4RowIds(
+    userId: string,
+  ): Promise<Record<(typeof SPRINT4_TABLES)[number], string[]>> {
+    const ids = {} as Record<(typeof SPRINT4_TABLES)[number], string[]>;
+    for (const table of SPRINT4_TABLES) {
+      const rows = await ds.query<{ id: string }[]>(
+        `SELECT "id" FROM "${table}" WHERE "userId" = $1 ORDER BY "id"`,
+        [userId],
+      );
+      ids[table] = rows.map((row) => row.id);
+    }
+    return ids;
+  }
+
   /** Sesi tambahan (family refresh token kedua) lewat login. */
   async function loginAgain(actor: Actor): Promise<string> {
     const res = await request(http)
@@ -376,6 +442,7 @@ describe('Hapus akun DELETE /me (e2e)', () => {
       const bystander = await signUp('saksi');
       await loginAgain(victim);
       const bystanderBefore = await rowsOf(bystander.id);
+      const bystanderSprint4 = await sprint4RowIds(bystander.id);
       const bystanderUser = await ds
         .getRepository(User)
         .findOneByOrFail({ id: bystander.id });
@@ -394,6 +461,7 @@ describe('Hapus akun DELETE /me (e2e)', () => {
       expect(await rowsOf(victim.id)).toEqual(EMPTY);
       expect(await rowsOf(bystander.id)).toEqual(bystanderBefore);
       expect(bystanderBefore).toEqual(SEEDED);
+      expect(await sprint4RowIds(bystander.id)).toEqual(bystanderSprint4);
       await expect(
         ds.getRepository(User).findOneByOrFail({ id: bystander.id }),
       ).resolves.toEqual(bystanderUser);
