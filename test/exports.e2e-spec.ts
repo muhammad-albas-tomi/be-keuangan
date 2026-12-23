@@ -2,7 +2,7 @@ import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { ThrottlerStorage, ThrottlerStorageService } from '@nestjs/throttler';
-import { Writable } from 'node:stream';
+import { Stream, Writable } from 'node:stream';
 import { finished } from 'node:stream/promises';
 import { EnvironmentVariables } from 'src/config/env.validation';
 import { AuthModule } from 'src/modules/auth/auth.module';
@@ -42,9 +42,12 @@ const HEADER =
   'tanggal,waktu,jenis,sumber,akun,akun_tujuan,kategori,nominal,catatan,id';
 const BOM = Buffer.from([0xef, 0xbb, 0xbf]);
 
-/** Body mentah (Buffer), supaya BOM dan CRLF diperiksa byte demi byte. */
+/**
+ * Body mentah (Buffer), supaya BOM dan CRLF diperiksa byte demi byte. `Stream` = induk respons
+ * superagent (tipe parser `.parse()`).
+ */
 const rawBody = (
-  res: NodeJS.ReadableStream,
+  res: Stream,
   callback: (error: Error | null, body: Buffer) => void,
 ) => {
   const chunks: Buffer[] = [];

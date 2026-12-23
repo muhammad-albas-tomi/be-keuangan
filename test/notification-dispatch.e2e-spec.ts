@@ -1,5 +1,6 @@
 import { Logger } from '@nestjs/common';
 import { NestExpressApplication } from '@nestjs/platform-express';
+import { AuthModule } from 'src/modules/auth/auth.module';
 import { CategoryKind } from 'src/modules/categories/enums/kind.enum';
 import { NotificationDispatchService } from 'src/modules/notifications/dispatch/notification-dispatch.service';
 import {
@@ -66,7 +67,9 @@ describe('Pengiriman notifikasi terjadwal (e2e)', () => {
   let deliveries: Delivery[];
 
   beforeAll(async () => {
-    app = await createTestApp({ imports: [NotificationsModule] });
+    // `AuthModule` mendaftarkan `ThrottlerModule` (global) yang dibutuhkan `AuthThrottle` di
+    // `NotificationsController`, seperti `AppModule`.
+    app = await createTestApp({ imports: [AuthModule, NotificationsModule] });
     ds = app.get(DataSource);
     dispatcher = app.get(NotificationDispatchService);
   });
