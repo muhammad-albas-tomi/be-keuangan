@@ -2,25 +2,45 @@ import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { EnvironmentVariables } from 'src/config/env.validation';
+import { AdviceService } from 'src/modules/advice/advice.service';
+import { CategoryKind } from 'src/modules/categories/enums/kind.enum';
 import { DailySnapshot } from 'src/modules/daily-limit/entities/daily-snapshot.entity';
 import { SnapshotService } from 'src/modules/daily-limit/snapshot.service';
 import { CleanupService } from 'src/modules/jobs/cleanup.service';
 import { CLEANUP_BATCH_SIZE } from 'src/modules/jobs/jobs.constants';
 import { JobsModule } from 'src/modules/jobs/jobs.module';
 import { SchedulerRunner } from 'src/modules/jobs/scheduler-runner.service';
+import { NotificationDispatchService } from 'src/modules/notifications/dispatch/notification-dispatch.service';
+import { PushPayload } from 'src/modules/notifications/interfaces/push-payload.interface';
+import {
+  PushSender,
+  VapidConfig,
+} from 'src/modules/notifications/push/push-sender';
 import { RecurringRule } from 'src/modules/recurring/entities/recurring-rule.entity';
+import { RecurringFrequency } from 'src/modules/recurring/enums/recurring-frequency.enum';
 import { RecurringService } from 'src/modules/recurring/recurring.service';
 import { Transaction } from 'src/modules/transactions/entities/transaction.entity';
 import { User } from 'src/modules/users/entities/user.entity';
 import { UsersService } from 'src/modules/users/users.service';
 import { DataSource } from 'typeorm';
+import { generateVAPIDKeys } from 'web-push';
 import { createTestApp } from './utils/app';
-import { createAccount, createCategory, createUser } from './utils/factories';
+import {
+  createAccount,
+  createCategory,
+  createTransaction,
+  createUser,
+} from './utils/factories';
 import { createBudget } from './utils/planning-factories';
 import {
   createDailySnapshot,
   createRecurringRule,
 } from './utils/sprint3-factories';
+import {
+  createAdviceLog,
+  createNotificationLog,
+  createPushSubscription,
+} from './utils/sprint4-factories';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -33,6 +53,14 @@ const TICK_AT = '2027-01-05T17:10:00.000Z';
 
 type StepName =
   'pending-timezones' | 'recurring-transactions' | 'daily-snapshots';
+
+const STEP_ORDER = [
+  'pending-timezones',
+  'recurring-transactions',
+  'daily-snapshots',
+  'advice',
+  'notifications',
+];
 
 /**
  * Worker S3 (kontrak §7, S3-BE-7) lewat `JobsModule` utuh: `SchedulerRunner.run(now)` dan
@@ -48,6 +76,9 @@ describe('Worker terjadwal S3 (e2e)', () => {
   let users: UsersService;
   let recurring: RecurringService;
   let snapshots: SnapshotService;
+  let advice: AdviceService;
+  let notifications: NotificationDispatchService;
+  let pushed: PushPayload[];
 
   const at = (iso: string): Date => {
     const now = new Date(iso);
@@ -88,6 +119,51 @@ describe('Worker terjadwal S3 (e2e)', () => {
     });
     return { user, rule };
   };
+
+  /**
+   * Bahan langkah S4 untuk pengguna `seedWorld`: langganan push, tagihan tetap jatuh tempo 01-08
+   * (R04, ≤ 5 hari), dan belanja fleksibel Rp 150.000 hari ini yang berubah 1 menit sebelum tick
+   * (melewati batas harian di zona mana pun dari dua zona pengguna → `limit100`).
+   */
+  const seedS4 = async (user: User) => {
+    await createPushSubscription(ds, { userId: user.id });
+    await createRecurringRule(ds, {
+      userId: user.id,
+      categoryId: (
+        await createCategory(ds, user.id, { kind: CategoryKind.FIXED })
+      ).id,
+      name: 'Listrik',
+      amount: 350_000,
+      frequency: RecurringFrequency.MONTHLY,
+      dayOfMonth: 8,
+      startOn: '2027-01-01',
+      nextRunOn: '2027-01-08',
+    });
+    const transaction = await createTransaction(ds, user.id, {
+      amount: 150_000,
+      categoryId: (await createCategory(ds, user.id)).id,
+      occurredOn: '2027-01-06',
+      occurredAt: new Date('2027-01-05T17:30:00.000Z'),
+    });
+    await ds.query(
+      `UPDATE "transactions" SET "updatedAt" = $1 WHERE "id" = $2`,
+      [new Date(Date.parse(TICK_AT) - 60_000).toISOString(), transaction.id],
+    );
+  };
+  const adviceCodes = async (userId: string) =>
+    (
+      await ds.query<{ ruleCode: string }[]>(
+        `SELECT "ruleCode" FROM "advice_log" WHERE "userId" = $1 ORDER BY 1`,
+        [userId],
+      )
+    ).map(({ ruleCode }) => ruleCode);
+  const notificationKinds = async (userId: string) =>
+    (
+      await ds.query<{ kind: string }[]>(
+        `SELECT "kind" FROM "notification_log" WHERE "userId" = $1 ORDER BY 1`,
+        [userId],
+      )
+    ).map(({ kind }) => kind);
 
   const userRow = (id: string) =>
     ds.getRepository(User).findOneByOrFail({ id });
@@ -138,11 +214,27 @@ describe('Worker terjadwal S3 (e2e)', () => {
     users = app.get(UsersService, { strict: false });
     recurring = app.get(RecurringService, { strict: false });
     snapshots = app.get(SnapshotService, { strict: false });
+    advice = app.get(AdviceService, { strict: false });
+    notifications = app.get(NotificationDispatchService, { strict: false });
   });
 
   beforeEach(async () => {
     // Langkah worker dan pembersihan memproses semua pengguna (cascade ke semua tabel milik pengguna).
     await ds.query('DELETE FROM "users"');
+    // Web Push dinyalakan dengan kunci uji dan pengirim palsu (tanpa jaringan, tidak bergantung `.env`).
+    pushed = [];
+    jest
+      .spyOn(app.get(VapidConfig, { strict: false }), 'details')
+      .mockReturnValue({
+        subject: 'mailto:e2e@example.test',
+        ...generateVAPIDKeys(),
+      });
+    jest
+      .spyOn(app.get<PushSender>(PushSender, { strict: false }), 'send')
+      .mockImplementation((_subscription, payload) => {
+        pushed.push(JSON.parse(payload) as PushPayload);
+        return Promise.resolve(201);
+      });
   });
 
   afterEach(() => {
@@ -211,6 +303,72 @@ describe('Worker terjadwal S3 (e2e)', () => {
         spent: 25_000,
       });
     });
+
+    it('lima langkah berurutan; satu tick menghasilkan saran dan notifikasi dari data nyata', async () => {
+      const { user } = await seedWorld();
+      await seedS4(user);
+      const order: string[] = [];
+      const track = <T extends object>(
+        name: string,
+        service: T,
+        method: keyof T & string,
+      ) => {
+        const original = (
+          service[method] as (now: Date) => Promise<unknown>
+        ).bind(service);
+        jest.spyOn(service, method as never).mockImplementation(((
+          now: Date,
+        ) => {
+          order.push(name);
+          return original(now);
+        }) as never);
+      };
+      track('pending-timezones', users, 'applyPendingTimezones');
+      track('recurring-transactions', recurring, 'generateDue');
+      track('daily-snapshots', snapshots, 'generateMissing');
+      track('advice', advice, 'evaluate');
+      track('notifications', notifications, 'dispatch');
+
+      await expect(runner.run(at(TICK_AT))).resolves.toBe(true);
+
+      expect(order).toEqual(STEP_ORDER);
+      // Pagi pertama 01-06 (Tokyo, zona baru): tagihan tetap 01-08 → R04.
+      expect(await adviceCodes(user.id)).toContain('R04');
+      expect(await notificationKinds(user.id)).toEqual(['limit100', 'limit80']);
+      expect(pushed).toEqual([
+        expect.objectContaining({ kind: 'limit100', tag: 'limit-2027-01-06' }),
+      ]);
+    });
+
+    it.each(['advice', 'notifications'] as const)(
+      'langkah S4 %s melempar → dicatat, langkah S4 lainnya tetap menghasilkan data',
+      async (failing) => {
+        const { user } = await seedWorld();
+        await seedS4(user);
+        (failing === 'advice'
+          ? jest.spyOn(advice, 'evaluate')
+          : jest.spyOn(notifications, 'dispatch')
+        ).mockRejectedValue(new Error('langkah dipaksa gagal'));
+        const error = jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation(() => undefined);
+
+        await expect(runner.run(at(TICK_AT))).resolves.toBe(true);
+
+        expect(error).toHaveBeenCalledWith(
+          expect.stringContaining(`"${failing}" gagal`),
+          expect.stringContaining('langkah dipaksa gagal'),
+        );
+        expect({
+          advice: (await adviceCodes(user.id)).length > 0,
+          notifications: (await notificationKinds(user.id)).length > 0,
+        }).toEqual({
+          advice: true,
+          notifications: true,
+          [failing]: false,
+        });
+      },
+    );
 
     it('tick yang sama diulang tidak mengubah apa pun (idempoten)', async () => {
       const { user, rule } = await seedWorld();
@@ -285,7 +443,12 @@ describe('Worker terjadwal S3 (e2e)', () => {
       release();
 
       expect([await first, second]).toEqual([true, false]);
-      expect(cleaned).toEqual({ syncReceipts: 0, refreshTokens: 0 });
+      expect(cleaned).toEqual({
+        syncReceipts: 0,
+        refreshTokens: 0,
+        notificationLogs: 0,
+        adviceLogs: 0,
+      });
       const state = await stateOf(user.id, rule.id);
       expect(state.transactions).toHaveLength(2);
       expect(state.snapshots).toHaveLength(5);
@@ -343,6 +506,8 @@ describe('Worker terjadwal S3 (e2e)', () => {
       await expect(cleanup.run(NOW)).resolves.toEqual({
         syncReceipts: oldReceipts + 1,
         refreshTokens: oldTokens + 1,
+        notificationLogs: 0,
+        adviceLogs: 0,
       });
 
       expect(await receiptTimes()).toEqual([
@@ -358,7 +523,55 @@ describe('Worker terjadwal S3 (e2e)', () => {
       await expect(cleanup.run(NOW)).resolves.toEqual({
         syncReceipts: 0,
         refreshTokens: 0,
+        notificationLogs: 0,
+        adviceLogs: 0,
       });
+    });
+
+    it('notification_log > 60 hari dan advice_log > 180 hari (tanggal UTC NOW) dihapus per batch; hari ke-60/180 tetap', async () => {
+      const user = await createUser(ds);
+      // NOW 2027-03-01: hari ke-60 = 2026-12-31, ke-61 = 2026-12-30; ke-180 = 2026-09-02, ke-181 = 2026-09-01.
+      const oldNotifications = CLEANUP_BATCH_SIZE + 7;
+      await ds.query(
+        `INSERT INTO "notification_log" ("userId", "kind", "refKey", "sentOn")
+         SELECT $1, 'billReminder', 'rule-' || n, '2026-11-01' FROM generate_series(1, $2) AS n`,
+        [user.id, oldNotifications],
+      );
+      for (const sentOn of ['2026-12-30', '2026-12-31', '2027-03-01']) {
+        await createNotificationLog(ds, {
+          userId: user.id,
+          refKey: sentOn,
+          sentOn,
+        });
+      }
+      for (const shownOn of [
+        '2026-08-01',
+        '2026-09-01',
+        '2026-09-02',
+        '2027-02-28',
+      ]) {
+        await createAdviceLog(ds, { userId: user.id, shownOn });
+      }
+
+      await expect(cleanup.run(NOW)).resolves.toEqual({
+        syncReceipts: 0,
+        refreshTokens: 0,
+        notificationLogs: oldNotifications + 1,
+        adviceLogs: 2,
+      });
+
+      const remaining = async (sql: string) =>
+        (await ds.query<{ day: string }[]>(sql)).map(({ day }) => day);
+      expect(
+        await remaining(
+          `SELECT to_char("sentOn", 'YYYY-MM-DD') AS "day" FROM "notification_log" ORDER BY 1`,
+        ),
+      ).toEqual(['2026-12-31', '2027-03-01']);
+      expect(
+        await remaining(
+          `SELECT to_char("shownOn", 'YYYY-MM-DD') AS "day" FROM "advice_log" ORDER BY 1`,
+        ),
+      ).toEqual(['2026-09-02', '2027-02-28']);
     });
   });
 

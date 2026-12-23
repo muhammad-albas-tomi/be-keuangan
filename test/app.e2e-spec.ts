@@ -86,6 +86,18 @@ const PROTECTED_ROUTES: [method: Method, path: string][] = [
   ['get', '/api/v1/recurring/upcoming'],
   ['patch', '/api/v1/recurring/{id}'],
   ['delete', '/api/v1/recurring/{id}'],
+  // S4 #30–#40 (kontrak S4 §1).
+  ['get', '/api/v1/push/config'],
+  ['get', '/api/v1/me/notification-settings'],
+  ['put', '/api/v1/me/notification-settings'],
+  ['post', '/api/v1/me/push-subscriptions'],
+  ['delete', '/api/v1/me/push-subscriptions'],
+  ['post', '/api/v1/me/notifications/test'],
+  ['get', '/api/v1/advice'],
+  ['post', '/api/v1/advice/{id}/feedback'],
+  ['get', '/api/v1/reports/periods'],
+  ['get', '/api/v1/reports/monthly'],
+  ['get', '/api/v1/exports/transactions.csv'],
 ];
 
 /** Kode error baru kontrak S3 §8. */
@@ -99,6 +111,16 @@ const S3_ERROR_CODES = [
   'accountHasRecurringRules',
   'sourceNotAllowed',
   'sourceImmutable',
+];
+
+/** Kode error baru kontrak S4 §11, plus `isPushKeys` (validasi `keys` langganan push). */
+const S4_ERROR_CODES = [
+  'pushEndpointNotAllowed',
+  'pushNotConfigured',
+  'noPushSubscription',
+  'dateRangeInvalid',
+  'exportTooLarge',
+  'isPushKeys',
 ];
 
 const withSomeId = (path: string): string => path.replace(/\{\w+\}/g, SOME_ID);
@@ -542,6 +564,18 @@ describe('AppModule (smoke e2e)', () => {
       expect(res.status).toBe(status);
     },
   );
+
+  it('dokumen OpenAPI S4 mendokumentasikan setiap kode error kontrak §11', () => {
+    const text = JSON.stringify(
+      SwaggerModule.createDocument(
+        app,
+        new DocumentBuilder().addBearerAuth().build(),
+      ),
+    );
+    for (const code of S4_ERROR_CODES) {
+      expect(text).toContain(`\`${code}\``);
+    }
+  });
 
   it('rute tak dikenal tetap 404 (pembeda dari rute aktif di atas)', async () => {
     const res = await request(http).get('/api/v1/tidak-ada');
