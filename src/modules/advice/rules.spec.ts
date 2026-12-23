@@ -359,7 +359,7 @@ describe('R05 amplop habis', () => {
     ).toEqual({
       ruleCode: AdviceRuleCode.R05,
       message:
-        'Amplop makan sudah habis. Pindahkan jatah atau tahan pengeluaran kategori ini.',
+        'Amplop makan sudah habis: terpakai Rp 500.000 dari jatah Rp 500.000. Pindahkan jatah atau tahan pengeluaran kategori ini.',
       amount: 500_000,
     });
     expect(
@@ -386,7 +386,7 @@ describe('R05 amplop habis', () => {
       }),
     ).toMatchObject({
       message:
-        'Amplop hiburan sudah habis. Pindahkan jatah atau tahan pengeluaran kategori ini.',
+        'Amplop hiburan sudah habis: terpakai Rp 110.000 dari jatah Rp 50.000. Pindahkan jatah atau tahan pengeluaran kategori ini.',
       amount: 110_000,
     });
   });

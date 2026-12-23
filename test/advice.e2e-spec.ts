@@ -508,7 +508,7 @@ describe('Saran F09 (e2e)', () => {
       expect.objectContaining({
         ruleCode: AdviceRuleCode.R05,
         message:
-          'Amplop makan sudah habis. Pindahkan jatah atau tahan pengeluaran kategori ini.',
+          'Amplop makan sudah habis: terpakai Rp 200.000 dari jatah Rp 200.000. Pindahkan jatah atau tahan pengeluaran kategori ini.',
         amount: 200_000,
         shownOn: '2027-01-03',
       }),

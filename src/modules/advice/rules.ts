@@ -344,12 +344,12 @@ export function ruleR05(input: {
       (a, b) => b.used - b.allocation - (a.used - a.allocation) || byName(a, b),
     );
   if (empty.length === 0) return null;
-  const { name, used } = empty[0];
+  const { name, used, allocation } = empty[0];
   return {
     ruleCode: AdviceRuleCode.R05,
     message: fitName(
       (category) =>
-        `Amplop ${category} sudah habis. Pindahkan jatah atau tahan pengeluaran kategori ini.`,
+        `Amplop ${category} sudah habis: terpakai ${formatRupiah(used)} dari jatah ${formatRupiah(allocation)}. Pindahkan jatah atau tahan pengeluaran kategori ini.`,
       name,
     ),
     amount: used,

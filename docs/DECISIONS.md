@@ -426,6 +426,10 @@ Kontrak hanya menetapkan isi (`body`). Judul, `tag`, dan `url`:
 - Alasan: setiap ekspor memegang satu koneksi selama unduhan (D-63) dan pool bawaan 10 koneksi; 3 ekspor menyisakan 7 untuk API, worker, dan notifikasi. Notifikasi uji memicu permintaan keluar ke layanan push, sehingga dibatasi agar tidak disalahgunakan sebagai pengirim massal.
 - Batasan: hitungan throttle dan slot in-memory per proses API. Beberapa instance melipatgandakan batas efektif (mis. 2 instance = 6 ekspor serentak terhadap pool DB masing-masing). Butuh penyimpanan bersama (mis. Redis) bila API diskalakan.
 
+### D-68 — Pesan R05 memuat angka terpakai dan jatah (BERLAKU, kontrak S4 §4.1, disetujui user 2026-12-23)
+- "Amplop {kategori} sudah habis: terpakai Rp X dari jatah Rp Y. Pindahkan jatah atau tahan pengeluaran kategori ini." Kalimat awal kontrak tidak memuat angka, padahal PRD F09 mewajibkan jumlah rupiah konkret di setiap saran.
+- Bentuk `AdviceDto` dan `amount` (= terpakai) tidak berubah. Saran yang sudah tersimpan di `advice_log` tetap memakai kalimat lama.
+
 ## J. Masih terbuka (butuh input)
 
 | ID | Butuh | Dampak jika belum ada |
