@@ -1211,8 +1211,8 @@ Dokumen OpenAPI `AppModule` (`SwaggerModule.createDocument`, cara §9.1) dibandi
 
 | # | Selisih (dokumentasi saja; runtime sesuai kontrak, diuji e2e) | Perbaikan usulan | Status |
 | --- | --- | --- | --- |
-| 1 | #40 `GET /exports/transactions.csv` tidak punya respons 200: `@ApiProduces('text/csv')` tanpa respons sukses, sehingga `text/csv`, header `Content-Disposition`/`Cache-Control`, dan urutan kolom tidak muncul di dokumen (0 kemunculan `text/csv`) | `@ApiOkResponse({ description: kolom §6, content: { 'text/csv': { schema: { type: 'string' } } }, headers: { 'Content-Disposition', 'Cache-Control' } })` di `exports.controller.ts` | **terbuka** (pemilik S4-BE-5) |
-| 2 | #33 `keys` bertipe `object` tanpa properti; bentuk `{p256dh, auth}` hanya ada di deskripsi dan contoh | Kelas dokumentasi `{p256dh: string, auth: string}` sebagai `type` `@ApiProperty` (validasi runtime `isPushKeys` tetap) | **terbuka** (pemilik S4-BE-2) |
+| 1 | #40 `GET /exports/transactions.csv` tidak punya respons 200: `@ApiProduces('text/csv')` tanpa respons sukses, sehingga `text/csv`, header `Content-Disposition`/`Cache-Control`, dan urutan kolom tidak muncul di dokumen (0 kemunculan `text/csv`) | `@ApiOkResponse({ description: kolom §6, content: { 'text/csv': { schema: { type: 'string' } } }, headers: { 'Content-Disposition', 'Cache-Control' } })` di `exports.controller.ts` | selesai |
+| 2 | #33 `keys` bertipe `object` tanpa properti; bentuk `{p256dh, auth}` hanya ada di deskripsi dan contoh | Kelas dokumentasi `{p256dh: string, auth: string}` sebagai `type` `@ApiProperty` (validasi runtime `isPushKeys` tetap) | selesai |
 
 **Sisa yang disengaja (pola S2/S3, §9.1–§9.2):** respons generik helper (`POST /advice/{id}/feedback` dan `GET /reports/monthly` ikut memuat 403/409/415/429/500 umum dan contoh 400 bawaan `required`/`minLength`); envelope `allOf: [{}, …]` atau `{properties: {data}}` tanpa tipe; `LocalDate` (`shownOn`, `periodStart`, `periodEnd`, `from`, `to`) bertipe `string` tanpa `format: date`; `summaryHour` bertipe `number`, bukan `integer` (validasi `isInt`); deskripsi respons 200 kosong di #30, #31, #32, #35.
 

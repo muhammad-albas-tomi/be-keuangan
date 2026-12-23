@@ -81,6 +81,13 @@ export class CreatePushSubscriptionDto {
   endpoint: string;
 
   @ApiProperty({
+    type: 'object',
+    additionalProperties: false,
+    required: ['p256dh', 'auth'],
+    properties: {
+      p256dh: { type: 'string', maxLength: PUSH_P256DH_MAX_LENGTH },
+      auth: { type: 'string', maxLength: PUSH_AUTH_MAX_LENGTH },
+    },
     description: `Kunci dari \`PushSubscription.toJSON().keys\`, base64url (p256dh ≤ ${PUSH_P256DH_MAX_LENGTH}, auth ≤ ${PUSH_AUTH_MAX_LENGTH} karakter)`,
     example: { p256dh: 'BNcRdreALRFX…', auth: 'tBHItJI5svbpez7KI4CCXg' },
   })

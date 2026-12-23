@@ -2,6 +2,7 @@ import { Controller, Get, Query, Res, UseGuards } from '@nestjs/common';
 import {
   ApiBadRequestResponse,
   ApiBearerAuth,
+  ApiOkResponse,
   ApiOperation,
   ApiProduces,
   ApiTags,
@@ -27,6 +28,21 @@ export class ExportsController {
       'Transaksi tidak terhapus dengan `occurredOn` di [from, to] sebagai CSV (BOM UTF-8, CRLF), urut occurredOn, occurredAt, id. Default rentang = periode berjalan',
   })
   @ApiProduces('text/csv')
+  @ApiOkResponse({
+    description:
+      'Berkas CSV. Kolom: tanggal, waktu, jenis, sumber, akun, akun_tujuan, kategori, nominal, catatan, id',
+    content: { 'text/csv': { schema: { type: 'string' } } },
+    headers: {
+      'Content-Disposition': {
+        description: '`attachment; filename="transaksi-<from>-<to>.csv"`',
+        schema: { type: 'string' },
+      },
+      'Cache-Control': {
+        description: '`no-store`',
+        schema: { type: 'string' },
+      },
+    },
+  })
   @UnauthorizedSwaggerExample()
   @ApiBadRequestResponse({
     description:
