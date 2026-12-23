@@ -40,12 +40,18 @@ describe('Snapshot harian F07-3 (e2e)', () => {
   const datesOf = async (userId: string) =>
     (await snapshotsOf(userId)).map(({ date }) => date);
 
-  /** Pengguna dengan anggaran Januari (F 3.100.000) dan satu kategori fleksibel. */
+  /**
+   * Pengguna dengan anggaran Januari (F 3.100.000) dan satu kategori fleksibel. Dilacak sejak awal
+   * anggarannya (`trackingStartOn`, kontrak S4 §7) kecuali `user` menimpanya.
+   */
   const setup = async (
     user: DeepPartial<User> = {},
     budget: DeepPartial<Budget> = {},
   ) => {
-    const owner = await createUser(ds, user);
+    const owner = await createUser(ds, {
+      trackingStartOn: budget.periodStart ?? JANUARY.periodStart,
+      ...user,
+    });
     await createBudget(ds, {
       userId: owner.id,
       ...JANUARY,
@@ -341,6 +347,96 @@ describe('Snapshot harian F07-3 (e2e)', () => {
       failed: 0,
     });
     expect(await ds.getRepository(Budget).countBy({ userId: user.id })).toBe(2);
+  });
+
+  describe('hari dilacak (trackingStartOn, kontrak S4 §7)', () => {
+    it('hanya tanggal ≥ trackingStartOn; snapshot lama di bawah batas tidak disentuh', async () => {
+      const { user } = await setup();
+      // Snapshot 01-01 sudah ada (mis. pengisian mundur S3, D-47), lalu batas dipindah ke 01-03.
+      await service.generateMissing(new Date('2027-01-01T17:05:00Z'));
+      const [old] = await snapshotsOf(user.id);
+      expect(old.date).toBe('2027-01-01');
+      await ds
+        .getRepository(User)
+        .update({ id: user.id }, { trackingStartOn: '2027-01-03' });
+
+      // 2027-01-05 00:05 WIB → kandidat 01-02..01-04, hanya 01-03 dan 01-04 yang dilacak.
+      expect(
+        await service.generateMissing(new Date('2027-01-04T17:05:00Z')),
+      ).toEqual({ users: 1, created: 2, failed: 0 });
+      const rows = await snapshotsOf(user.id);
+      expect(rows.map(({ date }) => date)).toEqual([
+        '2027-01-01',
+        '2027-01-03',
+        '2027-01-04',
+      ]);
+      expect(rows[0]).toEqual(old);
+    });
+
+    it('trackingStartOn null → tidak ada snapshot walau anggaran ber-income', async () => {
+      const { user } = await setup({ trackingStartOn: null });
+
+      expect(
+        await service.generateMissing(new Date('2027-01-04T17:05:00Z')),
+      ).toEqual({ users: 1, created: 0, failed: 0 });
+      expect(await snapshotsOf(user.id)).toEqual([]);
+    });
+
+    it('salinan periode ber-income mengisi trackingStartOn yang null, dan batasnya dipakai di langkah yang sama', async () => {
+      // `ensureCurrent` membaca jam proses: "hari ini" = jam nyata. UTC+14 supaya tanggalnya
+      // sering berbeda dari UTC.
+      const timeZone = 'Pacific/Kiritimati';
+      const todayBefore = toLocalDate({
+        instant: new Date().toISOString(),
+        timeZone,
+      });
+      const { user } = await setup(
+        { timezone: timeZone, trackingStartOn: null },
+        {
+          periodStart: addDays(todayBefore, -30),
+          periodEnd: addDays(todayBefore, -1),
+          income: 4_200_000,
+        },
+      );
+      // Dua hari ke depan: tanggal sejak hari ini (≥ batas baru) sudah boleh di-snapshot.
+      const now = new Date(Date.now() + 2 * 24 * 60 * 60_000);
+      const before = toLocalDate({
+        instant: new Date(now.getTime() - 5 * 60_000).toISOString(),
+        timeZone,
+      });
+
+      const result = await service.generateMissing(now);
+
+      const { trackingStartOn: tracking } = await ds
+        .getRepository(User)
+        .findOneByOrFail({ id: user.id });
+      const todayAfter = toLocalDate({
+        instant: new Date().toISOString(),
+        timeZone,
+      });
+      expect([todayBefore, todayAfter]).toContain(tracking);
+      const budgets = await ds.getRepository(Budget).find({
+        where: { userId: user.id },
+        order: { periodStart: 'ASC' },
+      });
+      expect(budgets).toHaveLength(2);
+      expect(budgets[1]).toMatchObject({
+        periodStart: todayBefore,
+        income: 4_200_000,
+      });
+      const last = [addDays(before, -1), budgets[1].periodEnd].sort()[0];
+      const expected: string[] = [];
+      for (let date = tracking!; date <= last; date = addDays(date, 1)) {
+        expected.push(date);
+      }
+      expect(expected.length).toBeGreaterThan(0);
+      expect(await datesOf(user.id)).toEqual(expected);
+      expect(result).toEqual({
+        users: 1,
+        created: expected.length,
+        failed: 0,
+      });
+    });
   });
 
   it('kegagalan satu pengguna di-rollback, dicatat dengan userId, dan tidak menghentikan lainnya', async () => {

@@ -61,6 +61,8 @@ describe('Worker terjadwal S3 (e2e)', () => {
       timezone: 'Asia/Jakarta',
       pendingTimezone: 'Asia/Tokyo',
       pendingTimezoneEffectiveOn: '2027-01-06',
+      // Dilacak sejak awal anggaran Januari (kontrak S4 §7).
+      trackingStartOn: '2027-01-01',
     });
     await createBudget(ds, {
       userId: user.id,

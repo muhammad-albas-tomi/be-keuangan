@@ -24,7 +24,8 @@ import { SnapshotService } from './snapshot.service';
 
 /**
  * `GET /daily-limit` (kontrak S3 §2 #23): hari ini dihitung live dari data server (A-S3-3),
- * tanggal lampau hanya dari snapshot dan tidak dihitung ulang (A-S3-1, F07-5).
+ * tanggal lampau hanya dari snapshot dan tidak dihitung ulang (A-S3-1, F07-5), dan hanya sejak
+ * `users.trackingStartOn` (kontrak S4 §7, D-56).
  */
 @Injectable()
 export class DailyLimitService {
@@ -35,14 +36,17 @@ export class DailyLimitService {
   ) {}
 
   async find(userId: string, date?: LocalDate): Promise<ResponseDailyLimitDto> {
-    const timeZone = await this.loadTimeZone(userId);
-    const today = localToday(timeZone);
+    const { timezone, trackingStartOn } = await this.loadUser(userId);
+    const today = localToday(timezone);
     const target = date ?? today;
 
     if (target > today) throw dateInFuture();
-    return target < today
-      ? this.fromSnapshot(userId, target)
-      : this.live(userId, timeZone, today);
+    if (target === today) return this.live(userId, timezone, today);
+    // Snapshot di bawah batas (pengisian mundur S3, D-47) tetap di tabel tetapi tidak dibaca.
+    if (trackingStartOn === null || target < trackingStartOn) {
+      throw snapshotNotFound();
+    }
+    return this.fromSnapshot(userId, target);
   }
 
   private async live(
@@ -89,9 +93,11 @@ export class DailyLimitService {
     });
   }
 
-  private async loadTimeZone(userId: string): Promise<string> {
+  private async loadUser(
+    userId: string,
+  ): Promise<Pick<User, 'timezone' | 'trackingStartOn'>> {
     const user = await this.dataSource.manager.findOne(User, {
-      select: { id: true, timezone: true },
+      select: { id: true, timezone: true, trackingStartOn: true },
       where: { id: userId },
     });
     if (!user) {
@@ -101,7 +107,7 @@ export class DailyLimitService {
         'Access token is invalid or expired.',
       );
     }
-    return user.timezone;
+    return user;
   }
 }
 

@@ -1005,4 +1005,94 @@ describe('Anggaran F02 (e2e)', () => {
       expect(foreign.fixedItems).toEqual([]);
     });
   });
+
+  describe('hari dilacak (trackingStartOn, kontrak S4 §7)', () => {
+    const trackingOf = async (userId: string) =>
+      (await ds.getRepository(User).findOneByOrFail({ id: userId }))
+        .trackingStartOn;
+
+    it('income pertama (termasuk 0) di tengah periode = hari ini lokal pengguna; PUT tanpa income tidak mengisi; sesudahnya tidak berubah', async () => {
+      // Pago Pago (UTC−11): 2027-03-14 18:00 lokal, tanggal UTC sudah 2027-03-15.
+      const { user, auth } = await newUser({ timezone: 'Pacific/Pago_Pago' });
+      okBudget(
+        await putCurrent(auth, {
+          fixedItems: [{ name: 'Sewa', amount: 1_000_000 }],
+        }),
+      );
+      okBudget(await putCurrent(auth, { income: null }));
+      expect(await trackingOf(user.id)).toBeNull();
+
+      expect(okBudget(await putCurrent(auth, { income: 0 }))).toMatchObject({
+        periodStart: '2027-03-01',
+        income: 0,
+      });
+      expect(await trackingOf(user.id)).toBe('2027-03-14');
+
+      // Lima hari kemudian: dikosongkan, diisi lagi, lalu zona berubah dan diisi lagi.
+      jest.setSystemTime(new Date('2027-03-20T05:00:00Z'));
+      try {
+        // Token baru: token lama sudah kedaluwarsa pada jam ini.
+        const later = authOf(user);
+        okBudget(await putCurrent(later, { income: null }));
+        okBudget(await putCurrent(later, { income: 7_000_000 }));
+        await ds
+          .getRepository(User)
+          .update({ id: user.id }, { timezone: 'Asia/Jakarta' });
+        okBudget(await putCurrent(later, { income: 8_000_000 }));
+      } finally {
+        jest.setSystemTime(NOW);
+      }
+      expect(await trackingOf(user.id)).toBe('2027-03-14');
+    });
+
+    it('PUT ber-income yang ditolak (400) tidak mengisi trackingStartOn', async () => {
+      const { user, auth } = await newUser();
+      const res = await putCurrent(auth, {
+        income: 5_000_000,
+        fixedItems: [{ name: 'Sewa', amount: 1, categoryId: randomUUID() }],
+      });
+
+      expect(res.status).toBe(400);
+      expect(await trackingOf(user.id)).toBeNull();
+    });
+
+    it('dua PUT ber-income serentak → keduanya 200 dan satu nilai', async () => {
+      const { user, auth } = await newUser();
+      await putCurrent(auth, {});
+
+      const results = await Promise.all([
+        putCurrent(auth, { income: 1_000_000 }),
+        putCurrent(auth, { income: 2_000_000 }),
+      ]);
+
+      expect(results.map((r) => r.status)).toEqual([200, 200]);
+      expect(await trackingOf(user.id)).toBe('2027-03-15');
+    });
+
+    it('salinan periode ber-income mengisi yang null, tidak mengubah yang terisi; salinan tanpa income tidak mengisi', async () => {
+      const fresh = await newUser();
+      const tracked = await newUser({ trackingStartOn: '2027-01-01' });
+      const noIncome = await newUser();
+      const february = { periodStart: '2027-02-01', periodEnd: '2027-02-28' };
+      await createBudget(ds, {
+        userId: fresh.user.id,
+        ...february,
+        income: 4_000_000,
+      });
+      await createBudget(ds, {
+        userId: tracked.user.id,
+        ...february,
+        income: 4_000_000,
+      });
+      await createBudget(ds, { userId: noIncome.user.id, ...february });
+
+      for (const { auth } of [fresh, tracked, noIncome]) {
+        expect(okBudget(await getCurrent(auth)).periodStart).toBe('2027-03-01');
+      }
+
+      expect(await trackingOf(fresh.user.id)).toBe('2027-03-15');
+      expect(await trackingOf(tracked.user.id)).toBe('2027-01-01');
+      expect(await trackingOf(noIncome.user.id)).toBeNull();
+    });
+  });
 });

@@ -26,7 +26,10 @@ export const incomeRequired = (): BadRequestException =>
     ),
   );
 
-/** 404 `snapshotNotFound`: tanggal lampau tanpa snapshot (tanpa anggaran/income saat itu, atau belum dibuat worker). */
+/**
+ * 404 `snapshotNotFound`: tanggal lampau tanpa snapshot (tanpa anggaran/income saat itu, atau belum
+ * dibuat worker), atau sebelum `users.trackingStartOn` / `trackingStartOn` kosong (kontrak S4 §7).
+ */
 export const snapshotNotFound = (): HttpException =>
   new HttpException(
     new BaseExceptionResponse(

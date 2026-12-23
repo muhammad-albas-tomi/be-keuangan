@@ -89,12 +89,18 @@ describe('Batas harian F07 (e2e)', () => {
     ]);
   };
 
-  /** Pengguna baru dengan anggaran (default: P 5.000.000, T 1.500.000 → F 3.500.000). */
+  /**
+   * Pengguna baru dengan anggaran (default: P 5.000.000, T 1.500.000 → F 3.500.000), dilacak sejak
+   * awal anggarannya (`trackingStartOn`, kontrak S4 §7) kecuali `user` menimpanya.
+   */
   const setup = async (
     budget: DeepPartial<Budget> = {},
     user: DeepPartial<User> = {},
   ) => {
-    const owner = await createUser(ds, user);
+    const owner = await createUser(ds, {
+      trackingStartOn: budget.periodStart ?? PERIOD_N20.periodStart,
+      ...user,
+    });
     const created = await createBudget(ds, {
       userId: owner.id,
       ...PERIOD_N20,
@@ -491,5 +497,111 @@ describe('Batas harian F07 (e2e)', () => {
       'snapshotNotFound',
       'date',
     );
+  });
+
+  describe('hari dilacak (trackingStartOn, kontrak S4 §7)', () => {
+    const trackingOf = async (userId: string) =>
+      (await ds.getRepository(User).findOneByOrFail({ id: userId }))
+        .trackingStartOn;
+
+    const putIncome = (auth: string, body: object) =>
+      request(http)
+        .put('/api/v1/budgets/current')
+        .set('Authorization', auth)
+        .send(body);
+
+    it('income diisi di tengah periode → batas = hari ini lokal (UTC−11), snapshot dan GET lampau hanya sejak itu', async () => {
+      // Pago Pago: 2027-03-14 18:00 lokal, tanggal UTC sudah 2027-03-15.
+      const { user, auth } = await setup(
+        { income: null },
+        { timezone: 'Pacific/Pago_Pago', trackingStartOn: null },
+      );
+      expect(
+        (await putIncome(auth, { fixedItems: [{ name: 'Sewa', amount: 1 }] }))
+          .status,
+      ).toBe(200);
+      expect((await putIncome(auth, { income: null })).status).toBe(200);
+      expect(await trackingOf(user.id)).toBeNull();
+
+      expect((await putIncome(auth, { income: 5_000_000 })).status).toBe(200);
+      expect(await trackingOf(user.id)).toBe('2027-03-14');
+
+      // 2027-03-17 01:00 Pago Pago → kandidat 03-05..03-16, dilacak hanya 03-14..03-16.
+      await snapshots.generateMissing(new Date('2027-03-17T12:00:00Z'));
+      const dates = (
+        await ds.getRepository(DailySnapshot).find({
+          where: { userId: user.id },
+          order: { date: 'ASC' },
+        })
+      ).map(({ date }) => date);
+      expect(dates).toEqual(['2027-03-14', '2027-03-15', '2027-03-16']);
+
+      jest.setSystemTime(new Date('2027-03-17T12:00:00Z'));
+      try {
+        // Token baru: token lama sudah kedaluwarsa pada jam ini.
+        const later = authOf(user);
+        expect(okLimit(await getLimit(later, { date: '2027-03-14' }))).toEqual(
+          expect.objectContaining({ date: '2027-03-14', source: 'snapshot' }),
+        );
+        expectError(
+          await getLimit(later, { date: '2027-03-13' }),
+          404,
+          'snapshotNotFound',
+          'date',
+        );
+
+        // Dikosongkan lalu diisi lagi, juga setelah zona berubah: batas tidak bergeser.
+        expect((await putIncome(later, { income: null })).status).toBe(200);
+        await ds
+          .getRepository(User)
+          .update({ id: user.id }, { timezone: 'Asia/Jakarta' });
+        expect((await putIncome(later, { income: 0 })).status).toBe(200);
+        expect(await trackingOf(user.id)).toBe('2027-03-14');
+      } finally {
+        jest.setSystemTime(NOW);
+      }
+    });
+
+    it('snapshot di bawah batas tetap di tabel tetapi 404; trackingStartOn null → semua tanggal lampau 404, hari ini tetap live', async () => {
+      const { user, auth } = await setup();
+      await snapshots.generateMissing(NOW);
+      const repository = ds.getRepository(DailySnapshot);
+      const stored = await repository.countBy({ userId: user.id });
+      expect(stored).toBe(10); // 03-05..03-14
+      expect(okLimit(await getLimit(auth, { date: '2027-03-11' }))).toEqual(
+        expect.objectContaining({ source: 'snapshot' }),
+      );
+
+      // Batas seperti hasil migrasi S4 setelah pengisian mundur D-47.
+      await ds
+        .getRepository(User)
+        .update({ id: user.id }, { trackingStartOn: '2027-03-12' });
+      expectError(
+        await getLimit(auth, { date: '2027-03-11' }),
+        404,
+        'snapshotNotFound',
+        'date',
+      );
+      expect(okLimit(await getLimit(auth, { date: '2027-03-12' }))).toEqual(
+        expect.objectContaining({ date: '2027-03-12', source: 'snapshot' }),
+      );
+
+      await ds
+        .getRepository(User)
+        .update({ id: user.id }, { trackingStartOn: null });
+      for (const date of ['2027-03-11', '2027-03-12', '2027-03-14']) {
+        expectError(
+          await getLimit(auth, { date }),
+          404,
+          'snapshotNotFound',
+          'date',
+        );
+      }
+      expect(okLimit(await getLimit(auth))).toMatchObject({
+        date: TODAY,
+        source: 'live',
+      });
+      expect(await repository.countBy({ userId: user.id })).toBe(stored);
+    });
   });
 });

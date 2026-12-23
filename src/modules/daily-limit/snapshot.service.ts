@@ -146,8 +146,9 @@ export class SnapshotService {
 
   /**
    * Langkah worker "snapshot harian" (kontrak S3 §7.3): untuk tiap pengguna ber-anggaran, tulis
-   * snapshot tanggal yang belum ada dengan `D < toLocalDate(now − 5 menit)` di zona pengguna,
-   * dari tanggal tertua, maks 62 per pengguna. Satu transaksi DB per pengguna di bawah
+   * snapshot tanggal yang belum ada dengan `trackingStartOn ≤ D < toLocalDate(now − 5 menit)` di
+   * zona pengguna (kontrak S4 §7; `trackingStartOn = null` → tidak ada), dari tanggal tertua, maks
+   * 62 per pengguna. Satu transaksi DB per pengguna di bawah
    * `lockUserWrites`; kegagalan satu pengguna di-rollback, dicatat, dan tidak menghentikan lainnya.
    * Idempoten: `ON CONFLICT ("userId", "date") DO NOTHING`, baris lama tidak pernah ditulis ulang.
    */
@@ -214,6 +215,7 @@ export class SnapshotService {
       await lockUserWrites(manager, user.id);
       if (await this.periodEnded(manager, user.id, today)) {
         // Periode baru (salinan periode terakhir, F02-5) supaya hari-hari berikutnya punya anggaran.
+        // Salinan berpemasukan bisa mengisi `trackingStartOn`, jadi batasnya dibaca sesudah ini.
         await this.budgets.ensureCurrent(user.id, manager);
       }
 
@@ -258,8 +260,10 @@ export class SnapshotService {
   }
 
   /**
-   * Tanggal tanpa snapshot sebelum `before`, hanya yang dimuat baris anggaran ber-`income`
-   * (tanggal lain dilewati, A-S3-8), urut dari yang tertua.
+   * Tanggal tanpa snapshot sebelum `before` dan sejak `users.trackingStartOn` (kosong bila `null`,
+   * D-56), hanya yang dimuat baris anggaran ber-`income` (tanggal lain dilewati, A-S3-8), urut
+   * dari yang tertua. Batas dibaca di query ini, sehingga di dalam transaksi ikut melihat
+   * `trackingStartOn` yang baru diisi salinan periode.
    */
   private async missingDates(
     manager: EntityManager,
@@ -270,12 +274,14 @@ export class SnapshotService {
     const rows = await manager.query<{ date: string }[]>(
       `SELECT DISTINCT to_char(d."day", 'YYYY-MM-DD') AS "date"
        FROM "budgets" b
+       JOIN "users" u ON u."id" = b."userId"
        CROSS JOIN LATERAL generate_series(
-         b."periodStart"::timestamp,
+         GREATEST(b."periodStart", u."trackingStartOn")::timestamp,
          LEAST(b."periodEnd", $2::date - 1)::timestamp,
          interval '1 day'
        ) AS d("day")
        WHERE b."userId" = $1
+         AND u."trackingStartOn" IS NOT NULL
          AND b."deletedAt" IS NULL
          AND b."income" IS NOT NULL
          AND b."periodStart" < $2::date

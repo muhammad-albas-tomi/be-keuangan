@@ -86,7 +86,10 @@ export class BudgetsService {
     return budget!;
   }
 
-  /** `PUT /budgets/current` (§3.3 #14): tulis P dan/atau ganti seluruh butir tagihan tetap. */
+  /**
+   * `PUT /budgets/current` (§3.3 #14): tulis P dan/atau ganti seluruh butir tagihan tetap. `income`
+   * terisi (termasuk 0) pertama kali juga mengisi `users.trackingStartOn` (kontrak S4 §7).
+   */
   async updateCurrent(
     userId: string,
     dto: UpdateBudgetDto,
@@ -97,7 +100,8 @@ export class BudgetsService {
         : parseFixedItems(dto.fixedItems);
 
     const budget = await this.dataSource.transaction(async (manager) => {
-      const current = await this.ensureCurrent(userId, manager);
+      const resolved = await this.resolveCurrent(userId, manager, true);
+      const current = resolved.budget!;
       // Mengunci baris anggaran: dua PUT serentak tidak boleh saling menyisip hapus + insert butir.
       await manager.findOneOrFail(Budget, {
         where: { id: current.id, userId },
@@ -106,6 +110,9 @@ export class BudgetsService {
 
       const changes: Partial<Pick<Budget, 'income' | 'fixedTotal'>> = {};
       if (dto.income !== undefined) changes.income = dto.income;
+      if (dto.income !== undefined && dto.income !== null) {
+        await this.markTrackingStart(manager, userId, resolved.clock);
+      }
 
       if (fixedItems) {
         await this.assertFixedCategories(manager, userId, fixedItems);
@@ -298,10 +305,31 @@ export class BudgetsService {
       await this.insertFixedItems(manager, userId, row.id, seed.fixedItems);
       await this.insertDefaultAllocations(manager, userId, row.id);
     }
+    // Salinan yang langsung berpemasukan bisa menjadi `income` pertama pengguna (kontrak S4 §7).
+    if (seed.income !== null) {
+      await this.markTrackingStart(manager, userId, clock);
+    }
     return manager.findOneByOrFail(Budget, {
       userId,
       periodStart: period.start,
     });
+  }
+
+  /**
+   * `users.trackingStartOn` = hari ini lokal saat `income` pertama kali terisi (D-56). UPDATE
+   * bersyarat `IS NULL`: sekali terisi tidak berubah, dan dari dua transaksi serentak yang kedua
+   * menunggu kunci baris lalu tidak lagi cocok (READ COMMITTED mengevaluasi ulang `WHERE`).
+   */
+  private async markTrackingStart(
+    manager: EntityManager,
+    userId: string,
+    clock: UserClock,
+  ): Promise<void> {
+    await manager.update(
+      User,
+      { id: userId, trackingStartOn: IsNull() },
+      { trackingStartOn: clock.today },
+    );
   }
 
   private async copySeed(
