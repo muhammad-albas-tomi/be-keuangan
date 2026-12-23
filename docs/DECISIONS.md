@@ -398,7 +398,7 @@ Keputusan pelaksanaan Sprint 4 di bawah diambil saat implementasi dan integrasi 
 - Ekspor berjalan di satu `QueryRunner` dengan transaksi `REPEATABLE READ READ ONLY`: hitungan batas 50.000 baris dan semua halaman keyset (1.000 baris) membaca snapshot data yang sama walau pengguna menyinkronkan transaksi selama unduhan.
 - Alternatif yang tidak dipilih: (a) melepas koneksi antar halaman. Transaksi yang tanggalnya diubah di tengah unduhan bisa muncul dua kali atau hilang, dan hitungan batas bisa berbeda dari isi berkas. (b) Menampung seluruh berkas di memori lalu mengirimnya. Sampai 50.000 baris per unduhan tertahan di memori proses, tanpa streaming.
 - Pengaman: batas waktu `drain` per potong (30 detik). Klien yang berhenti membaca diputus dan koneksinya dikembalikan; unduhan lambat yang masih bergerak tidak diputus. Klien putus → pembacaan berhenti dan koneksi dikembalikan.
-- Sisa risiko: jumlah ekspor serentak per pengguna belum dibatasi. Beberapa unduhan serentak yang masih bergerak masing-masing memegang satu koneksi pool (bawaan 10) dan bisa menghabiskannya. Masuk tinjauan keamanan akhir sprint.
+- Batas ekspor serentak (1 per akun, 3 per proses) dan throttle 10 per menit kini menutup risiko pool habis oleh unduhan paralel (D-67). Sisa risiko: batas itu per proses API, jadi beberapa instance melipatgandakannya terhadap DB yang sama.
 
 ### D-64 — Judul dan tujuan notifikasi terjadwal (S4-BE-6; BERLAKU, melengkapi kontrak S4 §2.1, §3)
 Kontrak hanya menetapkan isi (`body`). Judul, `tag`, dan `url`:
@@ -419,6 +419,12 @@ Kontrak hanya menetapkan isi (`body`). Judul, `tag`, dan `url`:
 - Ekspor: bila hanya salah satu `from`/`to` diisi, yang lain mengikuti batas periode anggaran berjalan (tanpa anggaran: periode alami dari `periodStartDay`); lalu aturan `dateRangeInvalid` berlaku seperti biasa.
 - Laporan periode berjalan membatasi seluruh `expenseByCategory` (tetap maupun fleksibel) s/d hari ini, sama dengan `flexibleSpent`; transaksi bertanggal besok (toleransi A-22) belum dihitung.
 - `GET /reports/monthly` tanpa `periodStart` dan tanpa anggaran ber-`income` → 404 `budgetNotFound`. Laporan tidak pernah membuat anggaran (beda dengan `GET /budgets/current`).
+
+### D-67 — Batas laju notifikasi uji dan ekspor CSV, batas ekspor serentak (S4-SEC; BERLAKU, kontrak S4 §2 #35 dan §6 #40, disetujui user 2026-12-23, opsi A)
+- `POST /me/notifications/test` dan `GET /exports/transactions.csv` memakai `AuthThrottle({ perAccount: true })`: 10 permintaan per menit per akun **dan** per IP (`THROTTLE_AUTH_LIMIT`/`THROTTLE_AUTH_TTL_SECONDS`, tanpa env baru), hitungan terpisah per rute. Lewat batas → 429 `tooManyRequests` + `Retry-After`; notifikasi uji tidak mengirim apa pun. `JwtAuthGuard` berjalan lebih dulu, jadi tanpa token → 401 dan tidak dihitung.
+- Ekspor: maks 1 berjalan per akun dan 3 untuk seluruh proses (`ExportLimits.maxConcurrentPerUser`/`maxConcurrentTotal`). Lewat → langsung 429 `tooManyRequests` (JSON, tanpa `Retry-After`, tanpa antre), sebelum koneksi DB dibuka dan sebelum header CSV. Slot lepas setelah koneksi kembali ke pool pada semua jalur.
+- Alasan: setiap ekspor memegang satu koneksi selama unduhan (D-63) dan pool bawaan 10 koneksi; 3 ekspor menyisakan 7 untuk API, worker, dan notifikasi. Notifikasi uji memicu permintaan keluar ke layanan push, sehingga dibatasi agar tidak disalahgunakan sebagai pengirim massal.
+- Batasan: hitungan throttle dan slot in-memory per proses API. Beberapa instance melipatgandakan batas efektif (mis. 2 instance = 6 ekspor serentak terhadap pool DB masing-masing). Butuh penyimpanan bersama (mis. Redis) bila API diskalakan.
 
 ## J. Masih terbuka (butuh input)
 

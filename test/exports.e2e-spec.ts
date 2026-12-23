@@ -1,7 +1,11 @@
 import { Logger } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { NestExpressApplication } from '@nestjs/platform-express';
+import { ThrottlerStorage, ThrottlerStorageService } from '@nestjs/throttler';
 import { Writable } from 'node:stream';
 import { finished } from 'node:stream/promises';
+import { EnvironmentVariables } from 'src/config/env.validation';
+import { AuthModule } from 'src/modules/auth/auth.module';
 import { Budget } from 'src/modules/budgets/entities/budget.entity';
 import { ExportsModule } from 'src/modules/exports/exports.module';
 import { ExportsService } from 'src/modules/exports/exports.service';
@@ -11,7 +15,7 @@ import { TransactionType } from 'src/modules/transactions/enums/transaction-type
 import { User } from 'src/modules/users/entities/user.entity';
 import request from 'supertest';
 import { App } from 'supertest/types';
-import { DataSource, DeepPartial } from 'typeorm';
+import { DataSource, DeepPartial, QueryRunner } from 'typeorm';
 import { PostgresDriver } from 'typeorm/driver/postgres/PostgresDriver';
 import { createTestApp } from './utils/app';
 import { signAccessToken } from './utils/auth';
@@ -54,7 +58,26 @@ interface PgPoolCounts {
   idleCount: number;
 }
 
+const RANGE = { from: '2027-03-01', to: '2027-03-31' };
+
+/**
+ * App uji: `AuthModule` mendaftarkan `ThrottlerModule` (global) yang dibutuhkan `AuthThrottle`, sama
+ * seperti `AppModule`. Batas serentak memakai bawaan (1 per akun, 3 total).
+ */
+const createExportsApp = (drainTimeoutMs?: number) =>
+  createTestApp({
+    imports: [
+      AuthModule,
+      ExportsModule.withLimits({
+        maxRows: MAX_ROWS,
+        pageSize: PAGE_SIZE,
+        ...(drainTimeoutMs === undefined ? {} : { drainTimeoutMs }),
+      }),
+    ],
+  });
+
 describe('Ekspor CSV F10-6 (e2e)', () => {
+  // Diganti app kedua di blok "batas serentak" (batas `drain` bawaan 30 detik).
   let app: NestExpressApplication;
   let http: App;
   let ds: DataSource;
@@ -84,6 +107,36 @@ describe('Ekspor CSV F10-6 (e2e)', () => {
 
   const idsOf = (rows: string[]) => rows.map((row) => row.split(',').at(-1));
 
+  const errorsOf = (res: request.Response) =>
+    (JSON.parse((res.body as Buffer).toString('utf8')) as ErrorBody).errors;
+
+  /** 429 `tooManyRequests` JSON, tanpa header CSV; `Retry-After` hanya dari throttle. */
+  const expectTooMany = (
+    res: request.Response,
+    { retryAfter }: { retryAfter: boolean },
+  ) => {
+    expect(res.status).toBe(429);
+    expect(res.headers['content-type']).toMatch(/^application\/json/);
+    expect(res.headers['content-disposition']).toBeUndefined();
+    expect(errorsOf(res)).toEqual([
+      {
+        code: 'tooManyRequests',
+        detail: expect.any(String) as unknown,
+        attr: null,
+      },
+    ]);
+    if (retryAfter) {
+      expect(Number(res.headers['retry-after'])).toBeGreaterThan(0);
+    } else {
+      expect(res.headers['retry-after']).toBeUndefined();
+    }
+  };
+
+  /** Slot akun ini bebas: ekspor satu hari langsung 200 (bukan 429). */
+  const expectSlotFree = async (auth: string) => {
+    csvLines(await getCsv(auth, { from: '2027-03-01', to: '2027-03-01' }));
+  };
+
   const expectError = (
     res: request.Response,
     code: string,
@@ -91,9 +144,9 @@ describe('Ekspor CSV F10-6 (e2e)', () => {
   ) => {
     expect(res.status).toBe(400);
     expect(res.headers['content-type']).toMatch(/^application\/json/);
-    expect(
-      (JSON.parse((res.body as Buffer).toString('utf8')) as ErrorBody).errors,
-    ).toEqual([{ code, detail: expect.any(String) as unknown, attr }]);
+    expect(errorsOf(res)).toEqual([
+      { code, detail: expect.any(String) as unknown, attr },
+    ]);
   };
 
   const setupUser = async (user: DeepPartial<User> = {}) => {
@@ -135,18 +188,16 @@ describe('Ekspor CSV F10-6 (e2e)', () => {
         'clearTimeout',
       ],
     });
-    app = await createTestApp({
-      imports: [
-        ExportsModule.withLimits({
-          maxRows: MAX_ROWS,
-          pageSize: PAGE_SIZE,
-          drainTimeoutMs: DRAIN_TIMEOUT_MS,
-        }),
-      ],
-    });
+    app = await createExportsApp(DRAIN_TIMEOUT_MS);
     http = app.getHttpServer();
     ds = app.get(DataSource);
   });
+
+  const resetThrottle = () =>
+    app.get<ThrottlerStorageService>(ThrottlerStorage).onApplicationShutdown();
+
+  // Semua request supertest berasal dari satu IP: kosongkan hitungan throttle per tes.
+  beforeEach(resetThrottle);
 
   afterAll(async () => {
     await app.close();
@@ -269,6 +320,8 @@ describe('Ekspor CSV F10-6 (e2e)', () => {
     const res = await getCsv(auth, range);
     expectError(res, 'exportTooLarge');
     expect(res.headers['content-disposition']).toBeUndefined();
+    // Slot serentak ikut lepas setelah `exportTooLarge`.
+    await expectSlotFree(auth);
   });
 
   it('koneksi DB dikembalikan ke pool setelah ditolak maupun berhasil (lebih banyak dari ukuran pool)', async () => {
@@ -277,10 +330,13 @@ describe('Ekspor CSV F10-6 (e2e)', () => {
       await spend(`2027-03-0${day}`);
     }
     const range = { from: '2027-03-01', to: '2027-03-31' };
+    // Hitungan throttle dikosongkan per permintaan: yang diuji di sini pool, bukan throttle.
     for (let attempt = 0; attempt < 12; attempt += 1) {
+      resetThrottle();
       expectError(await getCsv(auth, range), 'exportTooLarge');
     }
     for (let attempt = 0; attempt < 12; attempt += 1) {
+      resetThrottle();
       expect(
         csvLines(await getCsv(auth, { from: '2027-03-01', to: '2027-03-02' })),
       ).toHaveLength(2);
@@ -410,13 +466,27 @@ describe('Ekspor CSV F10-6 (e2e)', () => {
     expect(res.status).toBe(401);
   });
 
+  it('throttle per akun dan IP: tanpa token tetap 401 dan tidak dihitung; ke-10 lolos, ke-11 429 + Retry-After', async () => {
+    const limit = app
+      .get<ConfigService<EnvironmentVariables, true>>(ConfigService)
+      .get('THROTTLE_AUTH_LIMIT', { infer: true });
+    for (let attempt = 0; attempt <= limit; attempt += 1) {
+      const res = await request(http).get('/api/v1/exports/transactions.csv');
+      expect(res.status).toBe(401);
+    }
+
+    const { auth } = await setupUser();
+    for (let attempt = 1; attempt <= limit; attempt += 1) {
+      await expectSlotFree(auth);
+    }
+    expectTooMany(await getCsv(auth, RANGE), { retryAfter: true });
+  });
+
   /**
    * Klien buatan lewat `ExportsService.exportTransactions` (deterministik): `Writable` dengan
    * `highWaterMark` 1, sehingga setiap potong menunggu `drain` sampai `onWrite` memanggil `done`.
    */
   describe('klien lambat, macet, atau putus', () => {
-    const RANGE = { from: '2027-03-01', to: '2027-03-31' };
-
     const activeConnections = () => {
       const pool = (ds.driver as PostgresDriver).master as PgPoolCounts;
       return pool.totalCount - pool.idleCount;
@@ -439,8 +509,16 @@ describe('Ekspor CSV F10-6 (e2e)', () => {
       return { out, chunks, errors };
     };
 
-    /** Menjalankan satu ekspor sambil menghitung query halaman pada `QueryRunner`-nya. */
-    const runExport = async (userId: string, out: Writable) => {
+    /**
+     * Menjalankan satu ekspor sambil menghitung query halaman pada `QueryRunner`-nya.
+     * `patchExportRunner` mengubah hanya runner ekspor (dibuat tanpa mode); runner baca
+     * `manager.findOne` memakai mode `slave`.
+     */
+    const runExport = async (
+      userId: string,
+      out: Writable,
+      patchExportRunner?: (runner: QueryRunner) => void,
+    ) => {
       const createRunner = ds.createQueryRunner.bind(ds);
       // Semua runner (termasuk milik `manager.findOne`) diamati; query asli tetap dipanggil.
       const queries: { mock: { calls: unknown[][] } }[] = [];
@@ -448,6 +526,8 @@ describe('Ekspor CSV F10-6 (e2e)', () => {
         .spyOn(ds, 'createQueryRunner')
         .mockImplementation((mode) => {
           const runner = createRunner(mode);
+          // Patch dulu (memegang `query` asli), lalu spy penghitung memakai mock yang sama.
+          if (mode === undefined) patchExportRunner?.(runner);
           queries.push(jest.spyOn(runner, 'query'));
           return runner;
         });
@@ -469,8 +549,8 @@ describe('Ekspor CSV F10-6 (e2e)', () => {
       }
     };
 
-    it('klien berhenti membaca → respons diputus setelah batas waktu, halaman berikutnya tidak dibaca, koneksi kembali ke pool', async () => {
-      const { user, spend } = await setupUser();
+    it('klien berhenti membaca → respons diputus setelah batas waktu, halaman berikutnya tidak dibaca, koneksi dan slot kembali', async () => {
+      const { user, auth, spend } = await setupUser();
       await seedRows(spend);
       let heldDuringStall = -1;
       const { out, chunks, errors } = sink((index, done) => {
@@ -498,6 +578,7 @@ describe('Ekspor CSV F10-6 (e2e)', () => {
       expect(warn).toHaveBeenCalledTimes(1);
       expect(warn.mock.calls[0][0]).not.toContain(user.id);
       warn.mockRestore();
+      await expectSlotFree(auth);
     });
 
     it('unduhan lambat yang masih bergerak tidak diputus walau total waktunya melebihi batas per potong', async () => {
@@ -522,8 +603,8 @@ describe('Ekspor CSV F10-6 (e2e)', () => {
       expect(activeConnections()).toBe(0);
     });
 
-    it('klien putus di tengah unduhan → pembacaan halaman berhenti, koneksi kembali, tanpa error', async () => {
-      const { user, spend } = await setupUser();
+    it('klien putus di tengah unduhan → pembacaan halaman berhenti, koneksi dan slot kembali, tanpa error', async () => {
+      const { user, auth, spend } = await setupUser();
       await seedRows(spend);
       const { out, chunks, errors } = sink((index, done, self) => {
         done();
@@ -537,6 +618,214 @@ describe('Ekspor CSV F10-6 (e2e)', () => {
       expect(out.writableFinished).toBe(false);
       expect(errors).toEqual([]);
       expect(activeConnections()).toBe(0);
+      await expectSlotFree(auth);
+    });
+
+    it('selesai normal → slot kembali', async () => {
+      const { user, auth, spend } = await setupUser();
+      await seedRows(spend);
+      const { out } = sink((_index, done) => done());
+
+      expect(await runExport(user.id, out)).toBe(3);
+      await finished(out);
+      await expectSlotFree(auth);
+    });
+
+    it('galat query di tengah unduhan → respons diputus, koneksi dan slot kembali', async () => {
+      const { user, auth, spend } = await setupUser();
+      await seedRows(spend);
+      const { out, chunks, errors } = sink((_index, done) => done());
+      const logError = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+
+      const pageQueries = await runExport(user.id, out, (runner) => {
+        const query = runner.query.bind(runner);
+        let pages = 0;
+        jest
+          .spyOn(runner, 'query')
+          .mockImplementation((sql: string, parameters?: unknown[]) => {
+            if (sql.includes('"occurredAtKey"') && ++pages === 2) {
+              return Promise.reject(new Error('koneksi DB terputus'));
+            }
+            return query(sql, parameters);
+          });
+      });
+
+      expect(pageQueries).toBe(2);
+      expect(chunks).toHaveLength(2); // judul + halaman 1
+      expect(out.destroyed).toBe(true);
+      expect(out.writableFinished).toBe(false);
+      expect(errors).toEqual([]);
+      expect(logError).toHaveBeenCalledTimes(1);
+      logError.mockRestore();
+      expect(activeConnections()).toBe(0);
+      await expectSlotFree(auth);
+    });
+
+    it('connect() gagal → galat diteruskan sebelum header, slot kembali', async () => {
+      const { user, auth } = await setupUser();
+      const { out, chunks } = sink((_index, done) => done());
+
+      await expect(
+        runExport(user.id, out, (runner) => {
+          jest
+            .spyOn(runner, 'connect')
+            .mockRejectedValue(new Error('pool penuh'));
+        }),
+      ).rejects.toThrow('pool penuh');
+      expect(chunks).toEqual([]);
+      expect(activeConnections()).toBe(0);
+      await expectSlotFree(auth);
+    });
+
+    /**
+     * App kedua dengan batas `drain` bawaan (30 detik): klien yang sengaja tidak membaca
+     * memegang slotnya selama tes, tanpa diputus batas waktu kecil app pertama.
+     */
+    describe('batas serentak (1 per akun, 3 per proses)', () => {
+      let first: { app: NestExpressApplication; http: App; ds: DataSource };
+
+      beforeAll(async () => {
+        first = { app, http, ds };
+        app = await createExportsApp();
+        http = app.getHttpServer();
+        ds = app.get(DataSource);
+      });
+
+      afterAll(async () => {
+        await app.close();
+        ({ app, http, ds } = first);
+      });
+
+      /**
+       * Ekspor yang berjalan dengan klien yang berhenti membaca setelah judul. `stalled` selesai
+       * saat halaman 1 sudah ditulis (slot dan koneksi terpegang); `finish()` melanjutkan
+       * pembacaan dan menunggu ekspor selesai.
+       */
+      const holdExport = async (userId: string) => {
+        let resume: () => void = () => undefined;
+        let markStalled: () => void = () => undefined;
+        const stalled = new Promise<void>((resolve) => {
+          markStalled = resolve;
+        });
+        const { out } = sink((index, done) => {
+          if (index === 1) return done();
+          resume = done;
+          markStalled();
+        });
+        const running = app
+          .get(ExportsService)
+          .exportTransactions(userId, RANGE, () => out);
+        await Promise.race([stalled, running]);
+        return {
+          finish: async () => {
+            resume();
+            await running;
+            await finished(out);
+          },
+        };
+      };
+
+      /** Pengguna dengan satu transaksi di `RANGE` (satu halaman). */
+      const exporter = async () => {
+        const actor = await setupUser();
+        await actor.spend('2027-03-01');
+        return actor;
+      };
+
+      it('ekspor kedua akun yang sama → 429 tanpa Retry-After selagi yang pertama berjalan; setelah selesai bisa lagi', async () => {
+        const { user, auth } = await exporter();
+        const held = await holdExport(user.id);
+
+        expectTooMany(await getCsv(auth, RANGE), { retryAfter: false });
+        await expect(
+          app
+            .get(ExportsService)
+            .exportTransactions(
+              user.id,
+              RANGE,
+              () => sink(() => undefined).out,
+            ),
+        ).rejects.toMatchObject({ status: 429 });
+        expect(activeConnections()).toBe(1);
+
+        await held.finish();
+        expect(activeConnections()).toBe(0);
+        expect(idsOf(csvLines(await getCsv(auth, RANGE)))).toHaveLength(1);
+      });
+
+      it('tiga akun berjalan → akun keempat 429; setelah satu selesai, akun keempat berjalan', async () => {
+        const actors = await Promise.all([1, 2, 3, 4].map(() => exporter()));
+        const held = [];
+        for (const { user } of actors.slice(0, 3)) {
+          held.push(await holdExport(user.id));
+        }
+        const fourth = actors[3];
+
+        expectTooMany(await getCsv(fourth.auth, RANGE), {
+          retryAfter: false,
+        });
+
+        await held[0].finish();
+        expect(idsOf(csvLines(await getCsv(fourth.auth, RANGE)))).toHaveLength(
+          1,
+        );
+        await held[1].finish();
+        await held[2].finish();
+        expect(activeConnections()).toBe(0);
+      });
+
+      it('dua permintaan serentak dari satu akun → tepat satu 200, yang lain 429', async () => {
+        const { auth } = await exporter();
+        // Query halaman ditahan sampai salah satu respons tiba, supaya ekspor pertama pasti
+        // masih memegang slot saat permintaan kedua diperiksa.
+        let openGate: () => void = () => undefined;
+        const gate = new Promise<void>((resolve) => {
+          openGate = resolve;
+        });
+        const createRunner = ds.createQueryRunner.bind(ds);
+        const spy = jest
+          .spyOn(ds, 'createQueryRunner')
+          .mockImplementation((mode) => {
+            const runner = createRunner(mode);
+            // Hanya runner ekspor (tanpa mode); runner baca `manager.findOne` tidak disentuh.
+            if (mode !== undefined) return runner;
+            const query = runner.query.bind(runner);
+            jest
+              .spyOn(runner, 'query')
+              .mockImplementation(
+                async (sql: string, parameters?: unknown[]) => {
+                  if (sql.includes('"occurredAtKey"')) await gate;
+                  return (await query(sql, parameters)) as unknown;
+                },
+              );
+            return runner;
+          });
+
+        try {
+          const pending = [
+            getCsv(auth, RANGE).then((res) => res),
+            getCsv(auth, RANGE).then((res) => res),
+          ];
+          await Promise.race(pending);
+          openGate();
+          const responses = await Promise.all(pending);
+
+          expect(responses.map(({ status }) => status).sort()).toEqual([
+            200, 429,
+          ]);
+          expectTooMany(
+            responses.find(({ status }) => status === 429)!,
+            {
+              retryAfter: false,
+            },
+          );
+        } finally {
+          spy.mockRestore();
+        }
+        expect(activeConnections()).toBe(0);
+      });
     });
   });
 });

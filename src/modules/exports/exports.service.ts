@@ -12,6 +12,7 @@ import {
   MoreThanOrEqual,
   QueryRunner,
 } from 'typeorm';
+import { tooManyRequests } from '../auth/auth.exceptions';
 import { Budget } from '../budgets/entities/budget.entity';
 import { TransactionSource } from '../transactions/enums/transaction-source.enum';
 import { TransactionType } from '../transactions/enums/transaction-type.enum';
@@ -101,6 +102,9 @@ const pageSql = (withCursor: boolean) => `SELECT
 export class ExportsService {
   private readonly logger = new Logger(ExportsService.name);
   private readonly limits: ExportLimits;
+  /** Ekspor yang sedang memegang slot di proses ini: total dan per akun (entri dihapus saat 0). */
+  private running = 0;
+  private readonly runningByUser = new Map<string, number>();
 
   constructor(
     private readonly dataSource: DataSource,
@@ -111,8 +115,15 @@ export class ExportsService {
 
   /**
    * Validasi rentang dan batas baris SEBELUM `open` dipanggil (error = respons JSON 400 biasa).
-   * `open` memasang header lalu mengembalikan tujuan tulis; setelah itu error tidak bisa lagi
-   * menjadi JSON, jadi dicatat dan respons diputus (unduhan terpotong, bukan berkas "lengkap").
+   * `open` memasang header lalu mengembalikan tujuan tulis; setelah itu error apa pun (termasuk
+   * rollback/release yang gagal) tidak bisa lagi menjadi JSON, jadi dicatat dan respons diputus
+   * (unduhan terpotong, bukan berkas "lengkap"), tanpa diteruskan ke filter error.
+   *
+   * Batas serentak (kontrak §6, D-67): slot diambil sebelum koneksi DB dibuka; penuh → 429
+   * `tooManyRequests` tanpa antre. Slot dilepas di `finally`, setelah koneksi kembali ke pool, pada
+   * semua jalur (selesai, 400, `connect()` gagal, galat, klien putus atau macet). Respons yang
+   * lengkap baru diakhiri sesudahnya, jadi klien yang menunggu akhir unduhan bisa langsung
+   * mengekspor lagi tanpa 429.
    */
   async exportTransactions(
     userId: string,
@@ -122,6 +133,59 @@ export class ExportsService {
     const user = await this.loadUser(userId);
     const range = await this.resolveRange(userId, user, query);
 
+    const opened: { out?: Writable } = {};
+    let complete = false;
+    this.takeSlot(userId);
+    try {
+      complete = await this.stream(userId, user.timezone, range, () => {
+        opened.out = open(range);
+        return opened.out;
+      });
+    } catch (error) {
+      if (!opened.out) throw error;
+      this.logger.error(
+        `Ekspor CSV ${range.from}..${range.to} gagal setelah header terkirim; respons diputus`,
+        error instanceof Error ? error.stack : String(error),
+      );
+      opened.out.destroy();
+    } finally {
+      this.freeSlot(userId);
+    }
+    // Klien bisa putus selama rollback/release; `end()` pada respons yang sudah diputus tidak perlu.
+    if (complete && !opened.out!.destroyed) opened.out!.end();
+  }
+
+  /**
+   * Cek dan ambil slot dalam satu langkah sinkron (tanpa `await`), sehingga dua permintaan
+   * serentak tidak bisa sama-sama lolos.
+   */
+  private takeSlot(userId: string): void {
+    const mine = this.runningByUser.get(userId) ?? 0;
+    if (
+      mine >= this.limits.maxConcurrentPerUser ||
+      this.running >= this.limits.maxConcurrentTotal
+    ) {
+      throw tooManyRequests();
+    }
+    this.runningByUser.set(userId, mine + 1);
+    this.running += 1;
+  }
+
+  private freeSlot(userId: string): void {
+    this.running -= 1;
+    // `takeSlot` yang berhasil selalu mendahului, jadi entrinya ada.
+    const mine = this.runningByUser.get(userId)! - 1;
+    if (mine > 0) this.runningByUser.set(userId, mine);
+    else this.runningByUser.delete(userId);
+  }
+
+  /** `true` = semua baris tertulis; pemanggil mengakhiri respons setelah slot dilepas. */
+  private async stream(
+    userId: string,
+    timeZone: string,
+    range: ExportRange,
+    open: () => Writable,
+  ): Promise<boolean> {
     const runner = this.dataSource.createQueryRunner();
     await runner.connect();
     try {
@@ -137,16 +201,7 @@ export class ExportsService {
         throw exportTooLarge(this.limits.maxRows);
       }
 
-      const out = open(range);
-      try {
-        await this.writeRows(runner, userId, range, user.timezone, out);
-      } catch (error) {
-        this.logger.error(
-          `Ekspor CSV ${range.from}..${range.to} gagal setelah header terkirim; respons diputus`,
-          error instanceof Error ? error.stack : String(error),
-        );
-        out.destroy();
-      }
+      return await this.writeRows(runner, userId, range, timeZone, open());
     } finally {
       await closeRunner(runner);
     }
@@ -158,7 +213,7 @@ export class ExportsService {
     range: ExportRange,
     timeZone: string,
     out: Writable,
-  ): Promise<void> {
+  ): Promise<boolean> {
     let closed = false;
     out.once('close', () => {
       closed = true;
@@ -177,12 +232,12 @@ export class ExportsService {
       return outcome === 'written';
     };
 
-    if (!(await send(transactionCsvHeader()))) return;
+    if (!(await send(transactionCsvHeader()))) return false;
 
     let cursor: PageRow | null = null;
     for (;;) {
       // `close` dipancarkan di tick berikutnya; `destroyed` menangkap pemutusan yang baru terjadi.
-      if (closed || out.destroyed) return;
+      if (closed || out.destroyed) return false;
       const params: unknown[] = [
         userId,
         range.from,
@@ -214,11 +269,11 @@ export class ExportsService {
           }),
         )
         .join('');
-      if (!(await send(chunk))) return;
+      if (!(await send(chunk))) return false;
       if (rows.length < this.limits.pageSize) break;
       cursor = rows[rows.length - 1];
     }
-    out.end();
+    return true;
   }
 
   /**

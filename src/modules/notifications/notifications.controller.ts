@@ -23,6 +23,7 @@ import {
   ApiOperation,
   ApiServiceUnavailableResponse,
   ApiTags,
+  ApiTooManyRequestsResponse,
   getSchemaPath,
 } from '@nestjs/swagger';
 import type { Response } from 'express';
@@ -30,6 +31,7 @@ import { BaseSuccessResponse } from 'src/common/bases/base.response';
 import { UnauthorizedSwaggerExample } from 'src/common/swagger/swagger-example.response';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { AuthThrottle } from '../auth/security/auth-throttle';
 import { UpdateNotificationSettingsDto } from './dto/notification-settings.dto';
 import {
   CreatePushSubscriptionDto,
@@ -155,14 +157,23 @@ export class NotificationsController {
     await this.notificationsService.unsubscribe(userId, endpoint);
   }
 
+  /**
+   * Dibatasi per IP dan per akun (D-67): `JwtAuthGuard` (level controller) berjalan lebih dulu, jadi
+   * request tanpa token → 401 dan tidak dihitung; lewat batas → 429 tanpa mengirim apa pun.
+   */
   @Post('me/notifications/test')
   @HttpCode(HttpStatus.OK)
+  @AuthThrottle({ perAccount: true })
   @ApiOperation({
     summary: 'Kirim notifikasi uji ke semua langganan pengguna',
   })
   @ApiOkResponse({ schema: dataSchema(ResponseTestNotificationDto) })
   @ApiConflictResponse({
     description: '`noPushSubscription`: belum ada langganan',
+  })
+  @ApiTooManyRequestsResponse({
+    description:
+      '`tooManyRequests` + `Retry-After`: > 10 permintaan per menit per akun atau per IP; tidak ada yang dikirim',
   })
   @ApiServiceUnavailableResponse({ description: PUSH_NOT_CONFIGURED })
   async sendTest(

@@ -1,5 +1,10 @@
+import { ConfigService } from '@nestjs/config';
 import { NestExpressApplication } from '@nestjs/platform-express';
+import { ThrottlerStorage, ThrottlerStorageService } from '@nestjs/throttler';
 import { randomUUID } from 'node:crypto';
+import { EnvironmentVariables } from 'src/config/env.validation';
+import { AuthModule } from 'src/modules/auth/auth.module';
+import { ExportsModule } from 'src/modules/exports/exports.module';
 import { PushSubscription } from 'src/modules/notifications/entities/push-subscription.entity';
 import { DEFAULT_NOTIFICATION_SETTINGS } from 'src/modules/notifications/interfaces/notification-settings.interface';
 import { NotificationsModule } from 'src/modules/notifications/notifications.module';
@@ -47,13 +52,19 @@ describe('Notifikasi #30–#35 (e2e)', () => {
   let send: jest.SpyInstance<Promise<number>, Parameters<PushSender['send']>>;
 
   beforeAll(async () => {
-    app = await createTestApp({ imports: [NotificationsModule] });
+    // `AuthModule` mendaftarkan `ThrottlerModule` (global) untuk `AuthThrottle`, seperti `AppModule`;
+    // `ExportsModule` untuk membuktikan hitungan throttle terpisah per rute.
+    app = await createTestApp({
+      imports: [AuthModule, NotificationsModule, ExportsModule],
+    });
     http = app.getHttpServer();
     dataSource = app.get(DataSource);
     subscriptions = dataSource.getRepository(PushSubscription);
   });
 
   beforeEach(() => {
+    // Semua request supertest berasal dari satu IP: kosongkan hitungan throttle per tes.
+    app.get<ThrottlerStorageService>(ThrottlerStorage).onApplicationShutdown();
     vapidDetails = jest
       .spyOn(app.get(VapidConfig), 'details')
       .mockReturnValue(VAPID);
@@ -488,6 +499,36 @@ describe('Notifikasi #30–#35 (e2e)', () => {
         errors: [{ code: 'noPushSubscription' }],
       });
       expect(send).not.toHaveBeenCalled();
+    });
+
+    it('throttle per akun dan IP: tanpa token tetap 401 dan tidak dihitung; ke-10 lolos, ke-11 429 + Retry-After tanpa kirim; hitungan rute ekspor terpisah', async () => {
+      const limit = app
+        .get<ConfigService<EnvironmentVariables, true>>(ConfigService)
+        .get('THROTTLE_AUTH_LIMIT', { infer: true });
+      for (let attempt = 0; attempt <= limit; attempt += 1) {
+        const res = await request(http).post('/api/v1/me/notifications/test');
+        expect(res.status).toBe(401);
+      }
+
+      const user = await createUser(dataSource);
+      await createPushSubscription(dataSource, { userId: user.id });
+      for (let attempt = 1; attempt <= limit; attempt += 1) {
+        expect((await sendTest(user)).status).toBe(200);
+      }
+      expect(send).toHaveBeenCalledTimes(limit);
+
+      const blocked = await sendTest(user);
+      expect(blocked.status).toBe(429);
+      expect(blocked.body).toMatchObject({
+        errors: [{ code: 'tooManyRequests' }],
+      });
+      expect(Number(blocked.headers['retry-after'])).toBeGreaterThan(0);
+      expect(send).toHaveBeenCalledTimes(limit);
+
+      const exported = await request(http)
+        .get('/api/v1/exports/transactions.csv')
+        .set('Authorization', bearer(user));
+      expect(exported.status).toBe(200);
     });
 
     it('VAPID kosong → 503 pushNotConfigured tanpa pengiriman', async () => {

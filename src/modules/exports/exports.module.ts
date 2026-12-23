@@ -10,6 +10,7 @@ import {
 /**
  * Ekspor CSV transaksi (F10-6). Query lewat `DataSource` (satu `QueryRunner` per ekspor), tanpa
  * `forFeature`. Didaftarkan apa adanya di `AppModule` (batas bawaan `DEFAULT_EXPORT_LIMITS`).
+ * `AuthThrottle()` di controller butuh `ThrottlerModule` global dari `AuthModule` di aplikasi.
  */
 @Module({
   controllers: [ExportsController],

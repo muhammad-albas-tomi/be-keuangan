@@ -11,6 +11,10 @@ export interface ExportLimits {
    * menutup soket diputus setelahnya, supaya koneksi pool dan transaksinya tidak tertahan.
    */
   drainTimeoutMs: number;
+  /** Maks ekspor berjalan bersamaan per akun di proses ini; lebih → 429 `tooManyRequests` (D-67). */
+  maxConcurrentPerUser: number;
+  /** Maks ekspor berjalan bersamaan di seluruh proses (pool DB bawaan 10 koneksi, D-67). */
+  maxConcurrentTotal: number;
 }
 
 export const EXPORT_LIMITS = Symbol('EXPORT_LIMITS');
@@ -20,4 +24,6 @@ export const DEFAULT_EXPORT_LIMITS: ExportLimits = {
   maxDays: 366,
   pageSize: 1_000,
   drainTimeoutMs: 30_000,
+  maxConcurrentPerUser: 1,
+  maxConcurrentTotal: 3,
 };

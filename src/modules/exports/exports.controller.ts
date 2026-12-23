@@ -6,15 +6,20 @@ import {
   ApiOperation,
   ApiProduces,
   ApiTags,
+  ApiTooManyRequestsResponse,
 } from '@nestjs/swagger';
 import type { Response } from 'express';
 import { UnauthorizedSwaggerExample } from 'src/common/swagger/swagger-example.response';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { AuthThrottle } from '../auth/security/auth-throttle';
 import { FilteringExportsDto } from './dto/filtering-exports.dto';
 import { ExportsService } from './exports.service';
 
-/** Ekspor (F10-6), kontrak S4 §6 #40. `userId` selalu dari token. */
+/**
+ * Ekspor (F10-6), kontrak S4 §6 #40. `userId` selalu dari token. `JwtAuthGuard` (level controller)
+ * berjalan sebelum throttle, jadi request tanpa token → 401 dan tidak dihitung (D-67).
+ */
 @Controller('exports')
 @ApiTags('Exports')
 @ApiBearerAuth()
@@ -23,6 +28,7 @@ export class ExportsController {
   constructor(private readonly exportsService: ExportsService) {}
 
   @Get('transactions.csv')
+  @AuthThrottle({ perAccount: true })
   @ApiOperation({
     summary:
       'Transaksi tidak terhapus dengan `occurredOn` di [from, to] sebagai CSV (BOM UTF-8, CRLF), urut occurredOn, occurredAt, id. Default rentang = periode berjalan',
@@ -47,6 +53,10 @@ export class ExportsController {
   @ApiBadRequestResponse({
     description:
       '`dateRangeInvalid` (`attr: to`, `to` < `from` atau > 366 hari inklusif); `exportTooLarge` (> 50.000 baris); validasi `from`/`to` (`isDateString`/`matches`)',
+  })
+  @ApiTooManyRequestsResponse({
+    description:
+      '`tooManyRequests`: > 10 permintaan per menit per akun atau per IP (+ `Retry-After`), atau sudah ada 1 ekspor berjalan untuk akun ini / 3 di server (tanpa `Retry-After`). JSON, sebelum header CSV',
   })
   async transactionsCsv(
     @CurrentUser('id') userId: string,
