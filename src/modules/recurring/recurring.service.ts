@@ -279,14 +279,15 @@ export class RecurringService extends UserScopedService<RecurringRule> {
   /**
    * Satu butir per aturan aktif: kemunculan berikutnya mulai hari ini (atau `nextRunOn` bila
    * lebih lambat) yang jatuh dalam `days` hari (hari ini … hari ini + days − 1), urut `dueOn`
-   * lalu `name`.
+   * lalu `name`. `now` default jam proses (endpoint); langkah worker menyuntikkan jam tick.
    */
   async upcoming(
     userId: string,
     days: number,
+    now: Date = new Date(),
   ): Promise<ResponseRecurringUpcomingDto[]> {
     const manager = this.rules.manager;
-    const today = await this.today(manager, userId);
+    const today = await this.today(manager, userId, now);
     const rules = await manager.find(RecurringRule, {
       where: { userId, pausedAt: IsNull() },
       relations: { category: true },
@@ -521,10 +522,11 @@ export class RecurringService extends UserScopedService<RecurringRule> {
     if (errors.length > 0) throw new BadRequestException(errors);
   }
 
-  /** Hari ini menurut zona waktu efektif pengguna (D-06), jam proses. */
+  /** Hari ini menurut zona waktu efektif pengguna (D-06) pada `now` (default jam proses). */
   private async today(
     manager: EntityManager,
     userId: string,
+    now: Date = new Date(),
   ): Promise<LocalDate> {
     const user = await manager.findOne(User, {
       select: { id: true, timezone: true },
@@ -538,7 +540,7 @@ export class RecurringService extends UserScopedService<RecurringRule> {
       );
     }
     return toLocalDate({
-      instant: new Date().toISOString(),
+      instant: now.toISOString(),
       timeZone: user.timezone,
     });
   }
